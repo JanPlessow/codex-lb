@@ -346,12 +346,11 @@ async def test_force_probe_advances_usage_freshness_without_changing_oauth_refre
         last_refresh=oauth_refreshed_at,
     )
 
-    async def _fake_probe(self, *, access_token, chatgpt_account_id, model):
+    async def _fake_probe(self, *, access_token, chatgpt_account_id, model, route=None):
         del self, access_token, chatgpt_account_id, model
         return 200
 
-    async def _force_refresh_with_new_snapshot(self, account, *, ignore_refresh_disabled=False):
-        assert ignore_refresh_disabled is True
+    async def _force_refresh_with_new_snapshot(self, account):
         await self._usage_repo.add_account_snapshot(
             account.id,
             [
