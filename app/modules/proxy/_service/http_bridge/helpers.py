@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import inspect
 import json
 import logging
+import math
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from ipaddress import ip_address
-from typing import Any, Literal, Mapping, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Mapping, Protocol, TypeVar, cast
 from urllib.parse import urlparse
 
+import anyio
+
 from app.core import shutdown as shutdown_state
+from app.core.balancer import reauth_reason_blocks_routing
 from app.core.balancer.rendezvous_hash import select_node
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
@@ -36,11 +42,16 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
+from app.core.clock import REAL_SCHEDULER, Scheduler, clock_for, scheduler_for
 from app.core.config.settings import Settings, get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.errors import (
+    HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE,
+    HTTP_BRIDGE_LOCAL_RESET_MESSAGE,
     OpenAIErrorDetail,
     OpenAIErrorEnvelope,
+    OpenAIErrorParam,
+    coerce_error_param,
     openai_error,
     previous_response_stream_incomplete_error,
     response_failed_event,
@@ -53,6 +64,7 @@ from app.core.metrics.prometheus import (
     bridge_instance_mismatch_total,
     bridge_reattach_total,
     bridge_unanchored_handoff_recovery_total,
+    http_bridge_connections_total,
     http_bridge_prewarm_total,
     http_bridge_stuck_retire_total,
 )
@@ -64,6 +76,11 @@ from app.core.openai.requests import (
 from app.core.resilience.overload import local_overload_error
 from app.core.types import JsonValue
 from app.core.utils.request_id import get_request_id
+from app.core.utils.shared_future import (
+    _await_cleanup_deferring_cancellation,
+    _await_task_deferring_cancellation,
+    wait_on_shared_future,
+)
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import (
@@ -112,6 +129,9 @@ from app.modules.proxy._service.observability import (
     _record_continuity_owner_resolution as _record_continuity_owner_resolution,
 )
 from app.modules.proxy._service.observability import (
+    _record_continuity_replay_rejected as _record_continuity_replay_rejected,
+)
+from app.modules.proxy._service.observability import (
     _summarize_input as _summarize_input,
 )
 from app.modules.proxy._service.observability import (
@@ -124,9 +144,12 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _REQUEST_TRANSPORT_HTTP,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
+    _call_with_supported_optional_kwargs,
+    _disarm_pending_response_create_attempts,
     _http_bridge_session_supports_service_tier,
     _HTTPBridgeResponseCreateAttempt,
     _HTTPBridgeRetryCircuitAttemptSelection,
+    _HTTPBridgeRetryCircuitProbeClaim,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
     _WebSocketRequestState,
@@ -165,6 +188,7 @@ from app.modules.proxy._service.warmup import (
     _WarmupUsageSnapshot as _WarmupUsageSnapshot,
 )
 from app.modules.proxy.account_cache import is_account_routing_unavailable
+from app.modules.proxy.account_eligibility import reauth_account_is_routing_blocked
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _codex_backend_identity,
@@ -188,11 +212,15 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     _parse_openai_error,
 )
+from app.modules.proxy.http_continuation import inferred_http_bridge_key
 from app.modules.proxy.ring_membership import (
     RING_STALE_THRESHOLD_SECONDS,
     RingMembershipService,
 )
 from app.modules.proxy.selection_errors import selection_failure_response
+
+if TYPE_CHECKING:
+    from app.modules.proxy.load_balancer import AccountLease
 
 logger = logging.getLogger("app.modules.proxy.service")
 _TASK_CANCEL_TIMEOUT_SECONDS = 1.0
@@ -202,29 +230,950 @@ _http_bridge_pending_count_warning_last_logged: dict[tuple[str, str, str], float
 _HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS = 5.0
 # A healthy upstream acknowledges response.create promptly. Keep the
 # Keep the owner-side watchdog within the client-safe contract while honoring
-# the configured stuck-gate threshold when it is shorter.
+# the fixed stuck-gate threshold when it is shorter.
 _HTTP_BRIDGE_EVENTLESS_RESPONSE_CREATED_MAX_SECONDS = 60.0
+# Fixed bridge session lifecycle values (constantize-session-bridge-tunables).
+# These were never tuned in any deployment; tests monkeypatch the module
+# attribute, and every consumer reads it through this module at call time.
+HTTP_BRIDGE_IDLE_TTL_SECONDS: Final = 120.0
+HTTP_BRIDGE_CODEX_IDLE_TTL_SECONDS: Final = 900.0
+# Owner-side stuck handoff gate; anchored to the 300s wait Codex Desktop uses.
+HTTP_BRIDGE_STUCK_GATE_RETIRE_AFTER_SECONDS: Final = 300.0
 _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL = "missing_response_created_timeout"
+# Keep process-local *uncaptured* entries bounded. A denied entry is retained
+# until the matching durable anchor is confirmed cleared; evicting it would let
+# a stale durable row regain generation zero after enough unrelated denials.
+# This is intentionally a correctness bound, not an unconditional memory cap.
+_HTTP_BRIDGE_DENIED_ANCHOR_FENCE_MAX_IDS = 512
+
+
+@dataclass
+class _HTTPBridgeDeniedAnchorFence:
+    generation: int
+    active_request_ids: set[str]
+    owner_key: str | None = None
+    owner_epoch: int | None = None
+    superseded: bool = False
+    # A stale predecessor may not own the current durable slot, so its
+    # positive denial tombstone must survive request-pin release until a
+    # current owner confirms that durable anchor is gone.
+    retain_until_durable_clear: bool = False
+
+
+class _ReleaseHTTPBridgeRetryCircuitProbe(Protocol):
+    def __call__(
+        self,
+        session: "_HTTPBridgeSession",
+        *,
+        detail: str,
+        probe_owner: object | None = None,
+    ) -> Awaitable[bool]: ...
+
+
+def _resolve_http_bridge_reconnect_preferred_candidate_id(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState",
+    *,
+    skip_same_account: bool,
+    hard_close_account_bound: bool,
+    excluded_account_ids: set[str],
+    required_preferred_account_id: str | None,
+) -> str | None:
+    if skip_same_account:
+        return None
+    if hard_close_account_bound and session.account.id not in excluded_account_ids:
+        return session.account.id
+    if required_preferred_account_id is not None:
+        return required_preferred_account_id
+    if request_state.force_refresh_account_id is not None:
+        return request_state.force_refresh_account_id
+    if request_state.preferred_account_id is not None:
+        return request_state.preferred_account_id
+    if session.account.id not in excluded_account_ids:
+        return session.account.id
+    return None
+
+
+def _http_bridge_request_has_unsubmitted_durable_claim(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState",
+) -> bool:
+    if getattr(session, "durable_session_id", None) is None or getattr(session, "durable_owner_epoch", None) is None:
+        return False
+    has_recovery_claim = (
+        getattr(request_state, "recovery_attempt_fingerprint", None) is not None
+        and not getattr(request_state, "recovery_attempt_claimed", False)
+        and not getattr(request_state, "recovery_attempt_dispatched", False)
+    )
+    has_operation_claim = (
+        (getattr(request_state, "operation_created", False) or getattr(request_state, "operation_rebound", False))
+        and getattr(request_state, "operation_registered", False)
+        and getattr(request_state, "operation_id", None) is not None
+        and not getattr(request_state, "operation_dispatched", False)
+    )
+    return has_recovery_claim or has_operation_claim
+
+
+async def _abandon_http_bridge_model_replacement_after_probe(
+    service: _HTTPBridgeServiceProtocol,
+    session: "_HTTPBridgeSession",
+    *,
+    request_state: "_WebSocketRequestState",
+    release_account_lease: Callable[[], Awaitable[None]],
+    complete_failed_handoff: Callable[[], None],
+    release_probe: _ReleaseHTTPBridgeRetryCircuitProbe,
+) -> None:
+    """Clean up a failed model-replacement reconnect without falsifying owner loss."""
+
+    async def cleanup() -> None:
+        try:
+            await release_account_lease()
+        finally:
+            try:
+                complete_failed_handoff()
+            except (asyncio.CancelledError, Exception):
+                logger.warning(
+                    "HTTP bridge model-replacement handoff completion failed bridge_key=%s",
+                    _hash_identifier(session.key.affinity_key),
+                    exc_info=True,
+                )
+            try:
+                await release_probe(
+                    session,
+                    detail="model_replacement_connect_failed",
+                    probe_owner=request_state,
+                )
+            except (asyncio.CancelledError, Exception):
+                logger.warning(
+                    "HTTP bridge model-replacement probe release failed bridge_key=%s",
+                    _hash_identifier(session.key.affinity_key),
+                    exc_info=True,
+                )
+
+    cleanup_task = scheduler_for(service).create_task(cleanup())
+    _, cancellation = await _await_task_deferring_cancellation(cleanup_task)
+    if cancellation is not None:
+        raise cancellation
+
+
+def _record_pending_durable_session_release(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState",
+) -> None:
+    session.pending_durable_session_release = True
+    pending_owners = getattr(session, "pending_durable_session_release_request_states", None)
+    if pending_owners is not None and request_state not in pending_owners:
+        pending_owners.append(request_state)
+
+
+def _clear_pending_durable_session_release_owner(
+    session: "_HTTPBridgeSession",
+    request_state: "_WebSocketRequestState | None",
+) -> None:
+    if request_state is None:
+        return
+    pending_owners = getattr(session, "pending_durable_session_release_request_states", None)
+    if pending_owners is not None:
+        pending_owners[:] = [owner for owner in pending_owners if owner is not request_state]
+
+
+def _has_pending_durable_session_release_owners(session: "_HTTPBridgeSession") -> bool:
+    return bool(getattr(session, "pending_durable_session_release_request_states", None))
+
+
+async def _fail_http_bridge_owner_unavailable_after_probe(
+    service: _HTTPBridgeServiceProtocol,
+    session: "_HTTPBridgeSession",
+    *,
+    detail: str,
+    request_state: "_WebSocketRequestState",
+    release_account_lease: Callable[[], Awaitable[None]] | None,
+    complete_failed_handoff: Callable[[], None],
+    release_probe: _ReleaseHTTPBridgeRetryCircuitProbe,
+    owner_loss: bool = True,
+) -> None:
+    """Finish owner-loss cleanup before surfacing cancellation or failure."""
+    if not owner_loss:
+        assert release_account_lease is not None
+        await _abandon_http_bridge_model_replacement_after_probe(
+            service,
+            session,
+            request_state=request_state,
+            release_account_lease=release_account_lease,
+            complete_failed_handoff=complete_failed_handoff,
+            release_probe=release_probe,
+        )
+        return
+    lifecycle_lock_held = session.lifecycle_lock.statistics().owner == anyio.get_current_task()
+    # Capture the caller before moving cleanup into a child task. A reader
+    # awaiting this cleanup cannot also be cancelled and awaited by close.
+    if session.upstream_reader is asyncio.current_task():
+        session.upstream_reader = None
+
+    async def detach_session() -> None:
+        session.closed = True
+        async with service._http_bridge_lock:
+            service._detach_http_bridge_session_locked(session.key, expected_session=session)
+
+    async def run_step(label: str, operation: Awaitable[Any]) -> None:
+        """Keep best-effort cleanup moving when one step is interrupted."""
+        try:
+            await operation
+        except (asyncio.CancelledError, Exception):
+            logger.warning(
+                "HTTP bridge owner-loss cleanup step failed step=%s bridge_key=%s",
+                label,
+                _hash_identifier(session.key.affinity_key),
+                exc_info=True,
+            )
+
+    async def settle_pending_owner_unavailable() -> None:
+        # The reconnect failure is a proxy-owned continuity loss, not an
+        # upstream stream failure. Settle the detached requests with the
+        # stable owner-unavailable contract before the generic close path
+        # runs; otherwise close would pop them first and publish
+        # ``stream_incomplete`` (and potentially penalize the owner account),
+        # leaving the typed override assigned by the caller too late.
+        await run_step(
+            "owner_unavailable_pending_requests",
+            service._fail_pending_websocket_requests(
+                account=session.account,
+                account_id_value=session.account.id,
+                pending_requests=session.pending_requests,
+                pending_lock=session.pending_lock,
+                error_code="previous_response_owner_unavailable",
+                error_message="Previous response owner account is unavailable; retry later.",
+                api_key=None,
+                response_create_gate=session.response_create_gate,
+                penalize_account=False,
+            ),
+        )
+
+    async def cleanup() -> None:
+        # A submitter can append until it observes the same lifecycle state.
+        # Detach and disarm under one ownership interval so the probe cannot
+        # return while a late, still-eligible send remains routable.
+        transition_completed = False
+        try:
+            if lifecycle_lock_held:
+                await detach_session()
+                await _disarm_pending_response_create_attempts(session)
+            else:
+                async with session.lifecycle_lock:
+                    await detach_session()
+                    await _disarm_pending_response_create_attempts(session)
+            transition_completed = True
+        finally:
+            if release_account_lease is not None:
+                await run_step("selected_account_lease", release_account_lease())
+            try:
+                complete_failed_handoff()
+            except (asyncio.CancelledError, Exception):
+                logger.warning(
+                    "HTTP bridge owner-loss handoff completion failed bridge_key=%s",
+                    _hash_identifier(session.key.affinity_key),
+                    exc_info=True,
+                )
+            defer_durable_release = _http_bridge_request_has_unsubmitted_durable_claim(session, request_state)
+            if transition_completed:
+                try:
+                    await run_step(
+                        "probe_release",
+                        release_probe(session, detail=detail, probe_owner=request_state),
+                    )
+                finally:
+                    await settle_pending_owner_unavailable()
+                    # This terminal path must finish the cancellation-
+                    # deferred resource owner before the caller receives its
+                    # stable typed continuity error.  The bounded wrapper
+                    # may return while the detached session is still tracked
+                    # in the background.
+                    if defer_durable_release:
+                        _record_pending_durable_session_release(session, request_state)
+                        await _call_with_supported_optional_kwargs(
+                            service._close_http_bridge_session,
+                            session,
+                            optional_kwargs={"release_durable_session": False},
+                        )
+                    else:
+                        await service._close_http_bridge_session(session)
+            else:
+                # Do not return a probe whose session was not safely detached
+                # and disarmed.  The close still runs so its resources remain
+                # owned and discoverable while the transition error bubbles
+                # to the caller.
+                await settle_pending_owner_unavailable()
+                if defer_durable_release:
+                    _record_pending_durable_session_release(session, request_state)
+                    await _call_with_supported_optional_kwargs(
+                        service._close_http_bridge_session,
+                        session,
+                        optional_kwargs={"release_durable_session": False},
+                    )
+                else:
+                    await service._close_http_bridge_session(session)
+
+    cleanup_task = scheduler_for(service).create_task(cleanup())
+    _, cancellation = await _await_task_deferring_cancellation(cleanup_task)
+    if cancellation is not None:
+        raise cancellation
+
+
+async def _release_http_bridge_account_lease_deferring_cancellation(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    lease: Any,
+) -> asyncio.CancelledError | None:
+    """Release a selected lease after the caller's cancellation is deferred."""
+
+    async def release() -> None:
+        try:
+            await service._load_balancer.release_account_lease(lease)
+        except BaseException:
+            # Keep the handle on the detached session until the close owner
+            # confirms release. A selected replacement lease is not attached
+            # to ``session.account_lease`` yet, so losing it here would strand
+            # the balancer capacity when owner cleanup continues after this
+            # best-effort failure.
+            async with session.pending_lock:
+                if (session.account_lease is None or lease.lease_id != session.account_lease.lease_id) and all(
+                    item.lease_id != lease.lease_id for item in session.pending_account_lease_releases
+                ):
+                    session.pending_account_lease_releases.append(lease)
+            raise
+        else:
+            # Keep the lease attached until the balancer confirms release. A
+            # duplicate close can then safely retry the same idempotent handle
+            # without losing the only reference to it.
+            async with session.pending_lock:
+                if session.account_lease is not None and lease.lease_id == session.account_lease.lease_id:
+                    session.account_lease = None
+                session.pending_account_lease_releases[:] = [
+                    item for item in session.pending_account_lease_releases if item.lease_id != lease.lease_id
+                ]
+
+    release_task = scheduler_for(service).create_task(release(), name="http-bridge-account-lease-release")
+    _, cancellation = await _await_task_deferring_cancellation(release_task)
+    return cancellation
+
+
+async def _release_current_http_bridge_session_account_lease(
+    service: Any,
+    session: "_HTTPBridgeSession",
+) -> tuple[bool, set[str], list["AccountLease"]]:
+    """Release the current session account lease without taking ``pending_lock``."""
+    failed_account_leases: list[AccountLease] = []
+    attempted_lease_ids: set[str] = set()
+
+    # Release the current lease before taking ``pending_lock``. Existing close
+    # callers rely on this ordering: a wedged pending-settlement holder must
+    # not prevent account capacity from being returned. The session is already
+    # admission-closed before this helper runs, so no new current lease can be
+    # attached while the release awaits.
+    current_account_lease = getattr(session, "account_lease", None)
+    session.account_lease = None
+    had_current_lease = current_account_lease is not None
+    if current_account_lease is not None:
+        attempted_lease_ids.add(current_account_lease.lease_id)
+        try:
+            await service._load_balancer.release_account_lease(current_account_lease)
+        except (asyncio.CancelledError, Exception):
+            failed_account_leases.append(current_account_lease)
+            logger.warning("Failed to release HTTP bridge account lease during close", exc_info=True)
+    return had_current_lease, attempted_lease_ids, failed_account_leases
+
+
+async def _drain_http_bridge_session_pending_account_leases(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    had_current_lease: bool,
+    attempted_lease_ids: set[str],
+    failed_account_leases: list["AccountLease"],
+    release_none_when_empty: bool,
+) -> None:
+    """Drain retained account-lease handles at the pending-settlement boundary."""
+    pending_lock = getattr(session, "pending_lock", None)
+    pending_releases = getattr(session, "pending_account_lease_releases", None)
+    if pending_releases is None:
+        pending_account_leases: list[AccountLease] = []
+    elif pending_lock is not None:
+        async with pending_lock:
+            pending_account_leases = list(pending_releases)
+            pending_releases.clear()
+    else:
+        pending_account_leases = list(pending_releases)
+        pending_releases.clear()
+
+    deduplicated_leases: list[AccountLease] = []
+    seen_lease_ids: set[str] = set(attempted_lease_ids)
+    for lease in pending_account_leases:
+        if lease.lease_id not in seen_lease_ids:
+            seen_lease_ids.add(lease.lease_id)
+            deduplicated_leases.append(lease)
+
+    if not had_current_lease and not deduplicated_leases and release_none_when_empty:
+        # Preserve the existing close-call contract for balancer doubles and
+        # implementations that use a None release as an explicit close hook.
+        try:
+            await service._load_balancer.release_account_lease(None)
+        except (asyncio.CancelledError, Exception):
+            logger.warning("Failed to release HTTP bridge account lease during close", exc_info=True)
+    for account_lease in deduplicated_leases:
+        try:
+            await service._load_balancer.release_account_lease(account_lease)
+        except (asyncio.CancelledError, Exception):
+            failed_account_leases.append(account_lease)
+            logger.warning("Failed to release HTTP bridge account lease during close", exc_info=True)
+    if failed_account_leases:
+        if pending_releases is None:
+            session.pending_account_lease_releases = list(failed_account_leases)
+        elif pending_lock is not None:
+            async with pending_lock:
+                existing_lease_ids = {lease.lease_id for lease in pending_releases}
+                pending_releases.extend(
+                    lease for lease in failed_account_leases if lease.lease_id not in existing_lease_ids
+                )
+        else:
+            existing_lease_ids = {lease.lease_id for lease in pending_releases}
+            pending_releases.extend(
+                lease for lease in failed_account_leases if lease.lease_id not in existing_lease_ids
+            )
+
+
+async def _release_http_bridge_session_account_leases(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    release_none_when_empty: bool,
+) -> None:
+    """Release all session-owned account leases, retaining failed handles.
+
+    Resource close is single-flight, but a balancer can reject a release after
+    the socket has already closed. Keep those handles on the session so a
+    later close or explicit cleanup pass can retry them without repeating the
+    rest of transport teardown.
+    """
+    (
+        had_current_lease,
+        attempted_lease_ids,
+        failed_account_leases,
+    ) = await _release_current_http_bridge_session_account_lease(service, session)
+    await _drain_http_bridge_session_pending_account_leases(
+        service,
+        session,
+        had_current_lease=had_current_lease,
+        attempted_lease_ids=attempted_lease_ids,
+        failed_account_leases=failed_account_leases,
+        release_none_when_empty=release_none_when_empty,
+    )
+
+
+def _http_bridge_session_has_account_lease_releases(session: "_HTTPBridgeSession") -> bool:
+    return session.account_lease is not None or bool(session.pending_account_lease_releases)
+
+
+def _http_bridge_denied_anchor_fence_entry(
+    service: Any,
+    response_id: str,
+    *,
+    create: bool = False,
+) -> _HTTPBridgeDeniedAnchorFence | None:
+    """Read process-local denial state, tolerating older service doubles."""
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    if not isinstance(fences, dict):
+        if not create:
+            return None
+        fences = {}
+        setattr(service, "_http_bridge_denied_anchor_fences", fences)
+    entry = fences.get(response_id)
+    if isinstance(entry, _HTTPBridgeDeniedAnchorFence):
+        return entry
+    if isinstance(entry, int):
+        upgraded = _HTTPBridgeDeniedAnchorFence(entry, set())
+        fences[response_id] = upgraded
+        return upgraded
+    if not create:
+        return None
+    entry = _HTTPBridgeDeniedAnchorFence(0, set())
+    fences[response_id] = entry
+    return entry
+
+
+def _http_bridge_denied_anchor_fence_current_map(service: Any) -> dict[str, str]:
+    """Read/create the owner-to-current-denial map used to bound fence state."""
+    current = getattr(service, "_http_bridge_denied_anchor_fence_current", None)
+    if not isinstance(current, dict):
+        current = {}
+        setattr(service, "_http_bridge_denied_anchor_fence_current", current)
+    return current
+
+
+def _prune_http_bridge_denied_anchor_fences(service: Any) -> None:
+    """Drop idle, non-denied entries without evicting a live denial fence."""
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    if not isinstance(fences, dict):
+        return
+    while len(fences) > _HTTP_BRIDGE_DENIED_ANCHOR_FENCE_MAX_IDS:
+        idle_entries = [
+            (response_id, entry)
+            for response_id, entry in fences.items()
+            if (
+                isinstance(entry, _HTTPBridgeDeniedAnchorFence)
+                and entry.generation == 0
+                and not entry.active_request_ids
+            )
+        ]
+        if not idle_entries:
+            return
+        oldest_response_id, _oldest_entry = min(idle_entries, key=lambda item: item[1].generation)
+        fences.pop(oldest_response_id, None)
+
+
+def _drop_older_unpinned_http_bridge_denial_predecessors(
+    service: Any,
+    owner_key: str,
+    *,
+    response_id: str,
+) -> None:
+    """Keep only the newest unpinned stale predecessor for one owner.
+
+    A detached predecessor can publish after a successor has taken the same
+    durable owner.  Its denial still needs a positive fence while a prepared
+    request pins that response id, but retaining every late predecessor would
+    make the process-local ledger grow once per owner epoch.  Older entries
+    without request pins are superseded by the newest predecessor and can be
+    dropped. Pinned entries are marked superseded and remain only until their
+    request releases the pin.
+    """
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    if not isinstance(fences, dict):
+        return
+    for predecessor_response_id, entry in tuple(fences.items()):
+        if predecessor_response_id == response_id:
+            continue
+        if not isinstance(entry, _HTTPBridgeDeniedAnchorFence):
+            continue
+        if entry.owner_key != owner_key or not entry.retain_until_durable_clear:
+            continue
+        if entry.active_request_ids:
+            entry.superseded = True
+            entry.retain_until_durable_clear = False
+        else:
+            fences.pop(predecessor_response_id, None)
+
+
+def _retire_http_bridge_denied_anchor_predecessors_after_durable_clear(
+    service: Any,
+    owner_key: str,
+    *,
+    owner_epoch: int | None,
+    preserve_response_ids: Sequence[str] = (),
+) -> None:
+    """Retire stale predecessor fences after a newer owner clears its anchor.
+
+    A successful clear under the current owner proves that older response ids
+    are no longer the durable latest anchor.  Drop unpinned predecessor slots
+    and mark pinned slots superseded so their final release removes them.  The
+    explicit preserve set is used by session close while an unresolved cleanup
+    still needs its fence.
+    """
+    if owner_epoch is None:
+        return
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    if not isinstance(fences, dict):
+        return
+    preserved = set(preserve_response_ids)
+    for response_id, entry in tuple(fences.items()):
+        if response_id in preserved or not isinstance(entry, _HTTPBridgeDeniedAnchorFence):
+            continue
+        if (
+            entry.owner_key != owner_key
+            or not entry.retain_until_durable_clear
+            or entry.owner_epoch is None
+            or entry.owner_epoch >= owner_epoch
+        ):
+            continue
+        if entry.active_request_ids:
+            entry.superseded = True
+            entry.retain_until_durable_clear = False
+        else:
+            fences.pop(response_id, None)
+    _prune_http_bridge_denied_anchor_fences(service)
+
+
+def _schedule_http_bridge_background_cleanup(
+    service: Any,
+    awaitable: Coroutine[Any, Any, Any],
+    *,
+    name: str,
+    error_message: str,
+    attribute: tuple[str, Any] | None = None,
+) -> asyncio.Task[Any] | None:
+    """Track one best-effort cleanup task until it settles.
+
+    Denied-anchor retries and recovery-settlement retries have the same
+    ownership contract: callers must retain the task in the service registry,
+    remove it exactly once on completion, and consume failures so a transient
+    bookkeeping error cannot become an unhandled task exception.
+    """
+    cleanup_tasks = getattr(service, "_background_cleanup_tasks", None)
+    if cleanup_tasks is None:
+        if inspect.iscoroutine(awaitable):
+            awaitable.close()
+        return None
+    task = scheduler_for(service).create_task(awaitable, name=name)
+    if attribute is not None:
+        setattr(task, attribute[0], attribute[1])
+    cleanup_tasks.add(task)
+
+    def _discard(done_task: asyncio.Task[Any]) -> None:
+        cleanup_tasks.discard(done_task)
+        try:
+            done_task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.error(error_message, exc_info=True)
+
+    task.add_done_callback(_discard)
+    return task
+
+
+def _http_bridge_denied_anchor_fence_generation(service: Any, response_id: str) -> int:
+    entry = _http_bridge_denied_anchor_fence_entry(service, response_id)
+    return entry.generation if entry is not None else 0
+
+
+def _http_bridge_denied_anchor_fence_was_recorded(service: Any, response_id: str) -> bool:
+    """Return whether this process has already recorded a denial for an id."""
+    entry = _http_bridge_denied_anchor_fence_entry(service, response_id)
+    return bool(entry is not None and entry.generation > 0)
+
+
+def _retain_http_bridge_denied_anchor_fence(
+    service: Any,
+    response_id: str,
+    request_id: str,
+) -> int:
+    """Pin a response-id fence for the lifetime of one bridge request."""
+    entry = _http_bridge_denied_anchor_fence_entry(service, response_id, create=True)
+    assert entry is not None
+    entry.active_request_ids.add(request_id)
+    _prune_http_bridge_denied_anchor_fences(service)
+    return entry.generation
+
+
+def _capture_http_bridge_denied_anchor_fence(
+    service: Any,
+    response_id: str,
+    request_id: str,
+) -> tuple[int, bool]:
+    """Capture one anchor's generation and whether its denial is already known."""
+    generation = _retain_http_bridge_denied_anchor_fence(service, response_id, request_id)
+    return generation, _http_bridge_denied_anchor_fence_was_recorded(service, response_id)
+
+
+def _bind_http_bridge_proxy_injected_anchor(
+    service: Any,
+    request_state: _WebSocketRequestState,
+    *,
+    response_id: str | None,
+    proxy_injected: bool = True,
+    fence_request_id: str | None = None,
+) -> None:
+    """Bind denial provenance to the response id currently carried by a request."""
+    previous_fence_request_id = request_state.denied_proxy_injected_anchor_fence_request_id
+    _release_http_bridge_denied_anchor_fences(service, request_state.request_id)
+    if previous_fence_request_id is not None and previous_fence_request_id != request_state.request_id:
+        _release_http_bridge_denied_anchor_fences(service, previous_fence_request_id)
+    request_state.previous_response_id = response_id
+    request_state.proxy_injected_previous_response_id = proxy_injected and response_id is not None
+    request_state.denied_proxy_injected_anchor_fence_response_id = (
+        response_id if request_state.proxy_injected_previous_response_id else None
+    )
+    effective_fence_request_id = fence_request_id or previous_fence_request_id or request_state.request_id
+    request_state.denied_proxy_injected_anchor_fence_request_id = (
+        effective_fence_request_id if request_state.proxy_injected_previous_response_id else None
+    )
+    request_state.denied_proxy_injected_anchor_fence_generation_at_prepare = None
+    request_state.denied_proxy_injected_anchor_fence_was_already_denied = False
+    if request_state.proxy_injected_previous_response_id:
+        assert response_id is not None
+        (
+            request_state.denied_proxy_injected_anchor_fence_generation_at_prepare,
+            request_state.denied_proxy_injected_anchor_fence_was_already_denied,
+        ) = _capture_http_bridge_denied_anchor_fence(
+            service,
+            response_id,
+            effective_fence_request_id,
+        )
+
+
+def _forget_http_bridge_denied_anchor_fence(
+    service: Any,
+    response_id: str,
+    *,
+    owner_key: str | None = None,
+    owner_epoch: int | None = None,
+) -> bool:
+    """Release a denial tombstone once durable cleanup has been confirmed."""
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    if not isinstance(fences, dict):
+        return False
+    entry = fences.get(response_id)
+    if not isinstance(entry, _HTTPBridgeDeniedAnchorFence):
+        return False
+    if owner_key is not None and entry.owner_key != owner_key:
+        return False
+    if owner_epoch is not None and entry.owner_epoch != owner_epoch:
+        return False
+    current = _http_bridge_denied_anchor_fence_current_map(service)
+    if entry.owner_key is not None and current.get(entry.owner_key) == response_id:
+        current.pop(entry.owner_key, None)
+    # Durable cleanup is the confirmation that makes a positive tombstone
+    # dispensable.  Clear stale-predecessor retention before waiting for a
+    # pinned request's final release.
+    entry.retain_until_durable_clear = False
+    if entry.active_request_ids:
+        # A request prepared before the denial must remain fenced until its
+        # final pin is released, even after durable cleanup succeeds.
+        entry.superseded = True
+    else:
+        fences.pop(response_id, None)
+    if entry.owner_key is not None:
+        _retire_http_bridge_denied_anchor_predecessors_after_durable_clear(
+            service,
+            entry.owner_key,
+            owner_epoch=entry.owner_epoch,
+        )
+    _prune_http_bridge_denied_anchor_fences(service)
+    return True
+
+
+def _forget_http_bridge_denied_anchor_fence_owner(
+    service: Any,
+    owner_key: str,
+    *,
+    owner_epoch: int | None = None,
+    preserve_response_ids: Sequence[str] = (),
+) -> None:
+    """Drop unpinned fence slots for a closed or superseded owner epoch."""
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    if not isinstance(fences, dict):
+        return
+    for response_id, entry in tuple(fences.items()):
+        if not isinstance(entry, _HTTPBridgeDeniedAnchorFence) or entry.owner_key != owner_key:
+            continue
+        if response_id in preserve_response_ids:
+            continue
+        if owner_epoch is not None and entry.owner_epoch not in (None, owner_epoch):
+            continue
+        _forget_http_bridge_denied_anchor_fence(
+            service,
+            response_id,
+            owner_key=owner_key,
+            owner_epoch=entry.owner_epoch,
+        )
+
+
+def _release_http_bridge_denied_anchor_fences(service: Any, request_id: str) -> None:
+    """Release all response-id fences captured by a completed bridge request."""
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    if not isinstance(fences, dict):
+        return
+    for response_id, entry in list(fences.items()):
+        if not isinstance(entry, _HTTPBridgeDeniedAnchorFence):
+            continue
+        entry.active_request_ids.discard(request_id)
+        if (
+            entry.generation == 0 or (entry.superseded and not entry.retain_until_durable_clear)
+        ) and not entry.active_request_ids:
+            fences.pop(response_id, None)
+    _prune_http_bridge_denied_anchor_fences(service)
+
+
+def _record_http_bridge_denied_anchor_fence(
+    service: Any,
+    response_id: str,
+    *,
+    owner_key: str | None = None,
+    owner_epoch: int | None = None,
+) -> int:
+    """Record a denial after a request may have captured the old generation."""
+    current: dict[str, str] | None = None
+    if owner_key is not None:
+        current = _http_bridge_denied_anchor_fence_current_map(service)
+    fences = getattr(service, "_http_bridge_denied_anchor_fences", None)
+    prior_response_id = current.get(owner_key) if owner_key is not None and current is not None else None
+    existing_entry = fences.get(response_id) if isinstance(fences, dict) else None
+    stale_owner_publication = False
+    if (
+        isinstance(existing_entry, _HTTPBridgeDeniedAnchorFence)
+        and existing_entry.owner_key is not None
+        and not existing_entry.owner_key.startswith("local:")
+        and existing_entry.owner_epoch is not None
+        and (owner_key is None or owner_key.startswith("local:"))
+        and owner_epoch is None
+        # A local/ownerless predecessor cannot replace a durable successor's
+        # denial for the same anchor.  Keep the successor's owner mapping and
+        # generation authoritative; the late predecessor has no durable lease
+        # that could justify rewriting it.
+    ):
+        return existing_entry.generation
+    if (
+        isinstance(existing_entry, _HTTPBridgeDeniedAnchorFence)
+        and existing_entry.owner_key == owner_key
+        and owner_epoch is not None
+        and existing_entry.owner_epoch is not None
+        and owner_epoch < existing_entry.owner_epoch
+    ):
+        # A detached predecessor can publish after a successor has already
+        # claimed the same durable owner at a newer epoch.  The stale
+        # publication for this response was already recorded by the newer
+        # epoch; return its generation without rolling that entry back.
+        return existing_entry.generation
+    if prior_response_id is not None and prior_response_id != response_id and isinstance(fences, dict):
+        prior_entry = fences.get(prior_response_id)
+        if (
+            isinstance(prior_entry, _HTTPBridgeDeniedAnchorFence)
+            and owner_epoch is not None
+            and prior_entry.owner_epoch is not None
+            and owner_epoch < prior_entry.owner_epoch
+        ):
+            # The current owner slot belongs to a newer epoch.  Ignore this
+            # stale publication rather than superseding the successor fence.
+            # A pinned predecessor capture still needs a positive generation,
+            # though, so a prepared request cannot resend its denied anchor.
+            # Keep the positive tombstone even when no request is pinned: a
+            # later recapture of a stale durable row must observe this denial.
+            stale_owner_publication = True
+    if stale_owner_publication and owner_key is not None and owner_epoch is not None:
+        _drop_older_unpinned_http_bridge_denial_predecessors(
+            service,
+            owner_key,
+            response_id=response_id,
+        )
+    if (
+        not stale_owner_publication
+        and isinstance(fences, dict)
+        and prior_response_id is not None
+        and prior_response_id != response_id
+    ):
+        prior_entry = fences.get(prior_response_id)
+        if isinstance(prior_entry, _HTTPBridgeDeniedAnchorFence):
+            prior_entry.superseded = True
+            if not prior_entry.active_request_ids:
+                fences.pop(prior_response_id, None)
+    if owner_key is not None and current is not None:
+        # A session can first deny an anchor while it has only a process-local
+        # owner and later rebind that same denial to its durable owner. The
+        # fence entry has one authoritative owner, so retire any stale alias
+        # for the same response before publishing the new owner mapping.
+        for prior_owner_key, prior_response_id_for_owner in tuple(current.items()):
+            if prior_owner_key != owner_key and prior_response_id_for_owner == response_id:
+                current.pop(prior_owner_key, None)
+    if owner_key is not None and current is not None and not stale_owner_publication:
+        current[owner_key] = response_id
+    entry = _http_bridge_denied_anchor_fence_entry(service, response_id, create=True)
+    assert entry is not None
+    generation = getattr(service, "_http_bridge_denied_anchor_fence_generation", 0)
+    if not isinstance(generation, int):
+        generation = 0
+    generation += 1
+    setattr(service, "_http_bridge_denied_anchor_fence_generation", generation)
+    entry.generation = generation
+    entry.owner_key = owner_key
+    entry.owner_epoch = owner_epoch
+    # Keep a stale predecessor generation until a current owner confirms the
+    # durable anchor is gone; finalization may release its request pin without
+    # dropping this non-current owner entry prematurely.
+    entry.superseded = stale_owner_publication
+    entry.retain_until_durable_clear = stale_owner_publication
+    _prune_http_bridge_denied_anchor_fences(service)
+    return generation
+
+
+def _http_bridge_denied_anchor_fence_advanced(
+    service: Any,
+    request_state: _WebSocketRequestState,
+) -> bool:
+    response_id = request_state.previous_response_id
+    captured_generation = request_state.denied_proxy_injected_anchor_fence_generation_at_prepare
+    return bool(
+        request_state.proxy_injected_previous_response_id
+        and response_id is not None
+        and request_state.denied_proxy_injected_anchor_fence_response_id == response_id
+        and (
+            request_state.denied_proxy_injected_anchor_fence_was_already_denied
+            or (
+                captured_generation is not None
+                and captured_generation < _http_bridge_denied_anchor_fence_generation(service, response_id)
+            )
+        )
+    )
+
+
+# Silence before ``response.created`` is a different failure class than a
+# stream that started and then went quiet. When no unmatched upstream liveness
+# was observed, nothing exists upstream yet, so the request is safe to retry and
+# the upstream is not proven at fault. Keep it out of ``stream_idle_timeout``,
+# whose budget is the post-start ``stream_idle_timeout_seconds``.
+_HTTP_BRIDGE_EVENTLESS_TIMEOUT_DETAIL = HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE
+_HTTP_BRIDGE_EVENTLESS_TIMEOUT_MESSAGE = (
+    "HTTP responses session bridge saw no response events before its pre-response budget expired; "
+    "no response was created upstream, so the request is safe to retry"
+)
+_HTTP_BRIDGE_EVENTLESS_TIMEOUT_UNMATCHED_LIVENESS_MESSAGE = (
+    "HTTP responses session bridge saw upstream liveness before its pre-response budget expired, "
+    "but no response events were matched; retry may duplicate upstream work"
+)
+_HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE = (
+    "HTTP responses session bridge is cooling down after repeated upstream timeouts; retry shortly."
+)
+# Local bridge recovery closes and rebuilds our own upstream session. Reserve
+# upstream-close wording for frames the upstream actually sent.
+_HTTP_BRIDGE_LOCAL_RESET_MESSAGE = HTTP_BRIDGE_LOCAL_RESET_MESSAGE
 T = TypeVar("T")
 
 _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR = "_codex_lb_started_at"
+_HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR = "_codex_lb_teardown_started_at"
+_HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR = "_codex_lb_owner_task"
+_HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR = "_codex_lb_abort_error"
+_HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR = "_codex_lb_released"
+_HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR = "_codex_lb_owner_or_release"
+_HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR = "_codex_lb_owner_cancelled_by_abort"
+# Provenance marker for bridge failures raised strictly before the current
+# request dispatched upstream. Only exceptions carrying this attribute are
+# safe for the streaming wrapper's raw-HTTP replay.
+_HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR = "http_bridge_pre_submit_failure"
+# Provenance for a bridge failure whose prepared payload carried a continuity
+# anchor the incoming payload does not, making a raw-HTTP replay of the
+# incoming payload continuity-incomplete.
+_HTTP_BRIDGE_PREPARED_ANCHOR_ATTR = "http_bridge_prepared_continuity_anchor"
+# The raw HTTP path cannot enforce the bridge's verified durable owner.
+_HTTP_BRIDGE_OWNER_BOUND_RESEND_ATTR = "http_bridge_owner_bound_full_resend"
+# Provenance for a bridge retry-circuit cooldown suppression proved replay-safe
+# at the pre-dispatch submission gate. It cannot be inferred from the error
+# code: ``_raise_proxy_budget_exhausted`` emits the same
+# ``upstream_request_timeout`` for an ordinary pre-submit budget exhaustion,
+# which is overload or host-network evidence and must not be replayed.
+_HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR = "http_bridge_cooldown_suppression"
 _HTTP_BRIDGE_STALE_INFLIGHT_MIN_SECONDS = 120.0
+# Upper bound for the per-request fail-safe sweep's wait on a detached
+# session's ``pending_lock``. The sweep runs on every bridge request, so a
+# single detached generation whose lock never frees (2026-09-07: an anyio 4.13
+# Lock lost-wakeup left ~100 live request tasks queued behind one detached
+# session) must not park every request; a skipped pass is revisited by the
+# next request's sweep and by the session's own close/drain paths.
+_HTTP_BRIDGE_DETACHED_RETIRE_LOCK_WAIT_SECONDS = 5.0
 _HTTP_BRIDGE_STALE_INFLIGHT_TIMEOUT_MULTIPLIER = 6.0
 
 
-async def _await_task_deferring_cancellation(
-    task: asyncio.Task[T],
-) -> tuple[T, asyncio.CancelledError | None]:
-    """Finish critical cleanup while preserving the caller's cancellation."""
-
-    cancellation: asyncio.CancelledError | None = None
-    while True:
-        try:
-            return await asyncio.shield(task), cancellation
-        except asyncio.CancelledError as exc:
-            if task.cancelled():
-                raise
-            cancellation = cancellation or exc
+def _http_bridge_eventless_timeout_message(unmatched_upstream_liveness_count: int) -> str:
+    if unmatched_upstream_liveness_count > 0:
+        return _HTTP_BRIDGE_EVENTLESS_TIMEOUT_UNMATCHED_LIVENESS_MESSAGE
+    return _HTTP_BRIDGE_EVENTLESS_TIMEOUT_MESSAGE
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,12 +1213,23 @@ def _service_get_settings_cache() -> Any:
     return _service_global_or("get_settings_cache", get_settings_cache)()
 
 
-def _service_time() -> Any:
-    return _service_global_or("time", time)
+def _http_bridge_client_full_history_recovery_error() -> OpenAIErrorEnvelope:
+    """Ask the client to drop the anchor and resend its full local history.
+
+    Only used where the durable ledger has *proved* the anchored turn was
+    abandoned, so the resend cannot duplicate an accepted upstream response.
+    """
+    payload = openai_error(
+        "previous_response_not_found",
+        "Previous response was not found; retry without previous_response_id.",
+        error_type="invalid_request_error",
+    )
+    payload["error"]["param"] = "previous_response_id"
+    return payload
 
 
-def _proxy_admission_wait_timeout_seconds(settings: Any | None = None) -> float:
-    return cast(Callable[[Any | None], float], _service_global("_proxy_admission_wait_timeout_seconds"))(settings)
+def _proxy_admission_wait_timeout_seconds() -> float:
+    return cast(Callable[[], float], _service_global("_proxy_admission_wait_timeout_seconds"))()
 
 
 def _http_bridge_stale_inflight_seconds() -> float:
@@ -281,6 +1241,403 @@ def _http_bridge_stale_inflight_seconds() -> float:
         _HTTP_BRIDGE_STALE_INFLIGHT_MIN_SECONDS,
         admission_timeout * _HTTP_BRIDGE_STALE_INFLIGHT_TIMEOUT_MULTIPLIER,
     )
+
+
+def _http_bridge_inflight_age_seconds(future: Any, now: float) -> float:
+    started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
+    return max(0.0, now - started_at) if isinstance(started_at, (int, float)) else 0.0
+
+
+def _http_bridge_inflight_future_is_stale(
+    future: Any,
+    *,
+    now: float,
+    stale_after_seconds: float,
+) -> bool:
+    started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
+    return isinstance(started_at, (int, float)) and now - started_at >= stale_after_seconds
+
+
+def _mark_http_bridge_inflight_creation_owner(future: Any, *, started_at: float) -> None:
+    owner_task = asyncio.current_task()
+    assert owner_task is not None
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, started_at)
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, owner_task)
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR, asyncio.get_running_loop().create_future())
+
+
+def _signal_http_bridge_inflight_marker_released(future: Any) -> None:
+    released = getattr(future, _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR, None)
+    if isinstance(released, asyncio.Future) and not released.done():
+        released.set_result(None)
+
+
+def _pop_http_bridge_inflight_marker_locked(service: Any, key: "_HTTPBridgeSessionKey") -> Any | None:
+    """Unregister a marker and tell its capacity observers the slot is free."""
+
+    future = service._http_bridge_inflight_sessions.pop(key, None)
+    if future is not None:
+        _signal_http_bridge_inflight_marker_released(future)
+    return future
+
+
+def _http_bridge_inflight_owner_running(future: Any) -> bool:
+    owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+    return isinstance(owner_task, asyncio.Task) and not owner_task.done()
+
+
+def _http_bridge_key_is_synthesized_turn_state(key: "_HTTPBridgeSessionKey") -> bool:
+    return key.affinity_kind == "turn_state_header" and key.synthesized_turn_state
+
+
+def _http_bridge_session_knows_synthesized_turn_state(
+    session: "_HTTPBridgeSession",
+    turn_state: str,
+) -> bool:
+    return turn_state in session.synthesized_downstream_turn_state_aliases or (
+        session.key.affinity_key == turn_state and _http_bridge_key_is_synthesized_turn_state(session.key)
+    )
+
+
+def _http_bridge_local_turn_state_alias_is_synthesized_locked(
+    service: Any,
+    turn_state: str,
+    api_key_id: str | None,
+) -> bool:
+    alias_key = _http_bridge_turn_state_alias_key(turn_state, api_key_id)
+    session_key = service._http_bridge_turn_state_index.get(alias_key)
+    if session_key is None:
+        return False
+    session = service._http_bridge_sessions.get(session_key)
+    if _http_bridge_alias_target_is_stale(session):
+        return False
+    return _http_bridge_session_knows_synthesized_turn_state(session, turn_state)
+
+
+def _http_bridge_canonical_inflight_key_locked(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+) -> "_HTTPBridgeSessionKey":
+    future = service._http_bridge_inflight_sessions.get(key)
+    if future is None:
+        return key
+    return next(
+        (
+            candidate_key
+            for candidate_key, candidate_future in service._http_bridge_inflight_sessions.items()
+            if candidate_future is future and candidate_key == key
+        ),
+        key,
+    )
+
+
+def _abort_http_bridge_inflight_creation_locked(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    future: Any,
+    exc: BaseException,
+) -> bool:
+    if service._http_bridge_inflight_sessions.get(key) is not future:
+        return False
+    if getattr(future, "_http_bridge_handoff", False):
+        return False
+
+    owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+    caller_is_owner = isinstance(owner_task, asyncio.Task) and owner_task is asyncio.current_task()
+    owner_running = isinstance(owner_task, asyncio.Task) and not owner_task.done()
+    owner_finished = isinstance(owner_task, asyncio.Task) and owner_task.done()
+    abort_was_signalled = hasattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR)
+    future_was_pending = not future.done()
+
+    if future_was_pending:
+        setattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, clock_for(service).monotonic())
+        _fail_http_bridge_inflight_marker_for_waiters(future, exc)
+
+    if caller_is_owner or owner_finished or not isinstance(owner_task, asyncio.Task):
+        _pop_http_bridge_inflight_marker_locked(service, key)
+    elif owner_running and future_was_pending and not abort_was_signalled:
+        setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR, True)
+        owner_task.cancel()
+    return True
+
+
+def _abort_http_bridge_inflight_creation_by_future_locked(
+    service: Any,
+    future: Any,
+    exc: BaseException,
+) -> "_HTTPBridgeSessionKey | None":
+    key = next(
+        (key for key, candidate in service._http_bridge_inflight_sessions.items() if candidate is future),
+        None,
+    )
+    if key is None:
+        return None
+    return key if _abort_http_bridge_inflight_creation_locked(service, key, future, exc) else None
+
+
+async def _wait_for_http_bridge_aborted_owner(
+    future: Any,
+    *,
+    timeout: float,
+    scheduler: Scheduler = REAL_SCHEDULER,
+) -> bool:
+    abort_error = getattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR, None)
+    if abort_error is None:
+        return False
+    return await _wait_for_http_bridge_retained_owner(future, timeout=timeout, scheduler=scheduler)
+
+
+async def _wait_for_http_bridge_retained_owner(
+    future: Any,
+    *,
+    timeout: float,
+    scheduler: Scheduler = REAL_SCHEDULER,
+) -> bool:
+    owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+    if not isinstance(owner_task, asyncio.Task):
+        return False
+    if owner_task.done():
+        return True
+    # The slot is free once the exact marker is released, even while the
+    # creator's request task keeps running (for example a raw-HTTP fallback).
+    released = getattr(future, _HTTP_BRIDGE_INFLIGHT_RELEASED_ATTR, None)
+    shared: asyncio.Future[Any] = owner_task
+    if isinstance(released, asyncio.Future):
+        owner_or_release: asyncio.Future[None] | None = getattr(
+            future, _HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR, None
+        )
+        if owner_or_release is None:
+            notification: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+            # Detach the other source at completion, not on each observer's exit.
+            def _signal_first(done: asyncio.Future[Any]) -> None:
+                if not notification.done():
+                    other = released if done is owner_task else owner_task
+                    other.remove_done_callback(_signal_first)
+                    notification.set_result(None)
+
+            owner_task.add_done_callback(_signal_first)
+            released.add_done_callback(_signal_first)
+            setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_OR_RELEASE_ATTR, notification)
+            owner_or_release = notification
+        shared = owner_or_release
+    try:
+        await wait_on_shared_future(shared, timeout=timeout, scheduler=scheduler)
+    except TimeoutError:
+        if owner_task.done():
+            return True
+        return False
+    except asyncio.CancelledError:
+        current_task = asyncio.current_task()
+        if isinstance(current_task, asyncio.Task) and current_task.cancelling():
+            raise
+        if owner_task.done():
+            return True
+        raise
+    except BaseException:
+        return True
+    return True
+
+
+def _http_bridge_inflight_marker_is_settled(future: Any) -> bool:
+    """Return whether a registered in-flight marker already carries a terminal failure.
+
+    Aborted, failed, and cancelled creations keep their marker registered while
+    the exact owner task finalizes so the socket it still holds stays capacity
+    owned. Such a marker is a placeholder, never an awaitable creation result:
+    its failure belongs to the creator alone. A marker that resolved to a
+    session is a finished creation and stays awaitable.
+    """
+
+    return future.done() and (future.cancelled() or future.exception() is not None)
+
+
+def _fail_http_bridge_inflight_marker_for_waiters(future: Any, exc: BaseException) -> None:
+    """Settle a pending marker with an admission-side error every waiter must adopt.
+
+    Timeouts, the stale sweeper and shutdown speak for the whole admission
+    queue, unlike a creator's own failure, so the error is also recorded as the
+    marker's abort error for ``_http_bridge_inflight_abort_error``.
+    """
+
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR, exc)
+    if future.done():
+        return
+    if isinstance(exc, asyncio.CancelledError):
+        future.cancel()
+        return
+    future.set_exception(exc)
+    future.exception()
+
+
+def _http_bridge_capacity_wait_future_locked(service: Any) -> Any | None:
+    """Pick the in-flight marker a capacity waiter should observe.
+
+    A pending creation is preferred because its completion is the event that
+    frees or fills the slot. When only settled markers remain, return one so
+    the waiter observes its owner instead of racing a replacement creation;
+    the caller must never await a settled marker's result.
+    """
+
+    settled_future: Any | None = None
+    for future in service._http_bridge_inflight_sessions.values():
+        if getattr(future, "_http_bridge_handoff", False):
+            continue
+        if not _http_bridge_inflight_marker_is_settled(future):
+            return future
+        if settled_future is None:
+            settled_future = future
+    return settled_future
+
+
+async def _observe_http_bridge_retained_inflight_marker(
+    service: Any,
+    future: Any,
+    timeout: float,
+    request_deadline: float | None = None,
+    *,
+    max_sessions: int | None = None,
+) -> None:
+    """Wait for a settled marker's exact owner to finalize, then reclaim the marker.
+
+    The marker's own result is never adopted here: a creator's 402 or
+    cancellation is the creator's outcome, not the observing request's. If the
+    owner is still running once the bounded observation ends, raise the
+    structured capacity 429 and leave the owner-held marker registered.
+    """
+
+    error = _http_bridge_startup_wait_timeout_error(
+        "http_bridge_capacity",
+        code="capacity_exhausted_active_sessions",
+    )
+    timeout = _http_bridge_owner_observation_timeout_seconds(service, timeout, request_deadline)
+    retained_owner_finished = False
+    if timeout > 0:
+        retained_owner_finished = await _wait_for_http_bridge_retained_owner(
+            future,
+            timeout=timeout,
+            scheduler=scheduler_for(service),
+        )
+    if _http_bridge_inflight_owner_running(future) and not retained_owner_finished:
+        if request_deadline is None:
+            await service._http_bridge_lock.acquire()
+        else:
+            remaining = max(0.0, request_deadline - clock_for(service).monotonic())
+            if remaining > 0.0:
+                try:
+                    await scheduler_for(service).wait_for(
+                        service._http_bridge_lock.acquire(),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    raise error from None
+            elif getattr(service._http_bridge_lock, "locked", lambda: False)():
+                raise error
+            else:
+                await service._http_bridge_lock.acquire()
+        try:
+            marker_still_registered = any(
+                candidate is future for candidate in service._http_bridge_inflight_sessions.values()
+            )
+            if marker_still_registered and (
+                max_sessions is None or _http_bridge_capacity_generation_count(service) >= max_sessions
+            ):
+                raise error
+        finally:
+            service._http_bridge_lock.release()
+        # An unrelated waiter may also use a different released slot.
+        return
+    await service._evict_http_bridge_inflight_waiter(future, error)
+
+
+def _http_bridge_owner_observation_timeout_seconds(
+    service: object, wait_timeout_seconds: float, request_deadline: float | None
+) -> float:
+    if request_deadline is None:
+        return max(0.0, wait_timeout_seconds)
+    return max(0.0, min(wait_timeout_seconds, request_deadline - clock_for(service).monotonic()))
+
+
+async def _wait_for_http_bridge_aborted_owner_within_budget(
+    service: object,
+    future: Any,
+    wait_timeout_seconds: float,
+    request_deadline: float | None,
+) -> bool:
+    timeout_seconds = _http_bridge_owner_observation_timeout_seconds(service, wait_timeout_seconds, request_deadline)
+    return timeout_seconds > 0 and await _wait_for_http_bridge_aborted_owner(
+        future,
+        timeout=timeout_seconds,
+        scheduler=scheduler_for(service),
+    )
+
+
+def _http_bridge_turn_state_session_key(
+    turn_state: str,
+    api_key_id: str | None,
+    *,
+    synthesized: bool = False,
+) -> _HTTPBridgeSessionKey:
+    return _HTTPBridgeSessionKey(
+        "turn_state_header",
+        turn_state,
+        api_key_id,
+        synthesized_turn_state=synthesized,
+    )
+
+
+def _http_bridge_turn_state_key_from(
+    source_key: _HTTPBridgeSessionKey,
+    turn_state: str,
+    api_key_id: str | None,
+    *,
+    synthesized: bool = False,
+) -> _HTTPBridgeSessionKey:
+    return _http_bridge_turn_state_session_key(
+        turn_state,
+        api_key_id,
+        synthesized=synthesized
+        or (_http_bridge_key_is_synthesized_turn_state(source_key) and source_key.affinity_key == turn_state),
+    )
+
+
+def _http_bridge_inflight_creation_can_register(future: Any) -> bool:
+    return not hasattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR)
+
+
+def _http_bridge_inflight_abort_error(future: Any) -> BaseException | None:
+    """Return the admission-side error that aborted this marker, if any.
+
+    Only eviction errors recorded by a timing-out waiter or the stale sweeper
+    live here; a creator's own failure never does, which lets waiters tell an
+    overload verdict that applies to them apart from a rejection that does not.
+    """
+
+    abort_error = getattr(future, _HTTP_BRIDGE_INFLIGHT_ABORT_ERROR_ATTR, None)
+    return abort_error if isinstance(abort_error, BaseException) else None
+
+
+def _http_bridge_admission_cancellation_error(future: Any, exc: BaseException) -> BaseException | None:
+    """Translate an admission-triggered owner cancel into the recorded abort error.
+
+    The creator is a client request task, so ``_abort_http_bridge_inflight_creation_locked``
+    cancels it to stop creation. Only that cancel is translated; a genuine client
+    cancellation (another pending cancel request) keeps propagating.
+    """
+
+    if not isinstance(exc, asyncio.CancelledError) or not getattr(
+        future, _HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR, False
+    ):
+        return None
+    abort_error = _http_bridge_inflight_abort_error(future)
+    task = asyncio.current_task()
+    if abort_error is None or isinstance(abort_error, asyncio.CancelledError) or task is None:
+        return None
+    if task.cancelling() > 1:
+        return None
+    setattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_CANCELLED_ATTR, False)
+    task.uncancel()
+    return abort_error
 
 
 def _normalize_responses_request_payload_for_bridge(payload: ResponsesRequest) -> ResponsesRequest:
@@ -349,13 +1706,18 @@ def _http_bridge_pending_count_nowait(
         visible_pending_count = sum(
             1 for request_state in session.pending_requests if request_counts_against_queue(request_state)
         )
-        return max(visible_pending_count, session.queued_request_count)
+        # A registered admission waiter is live work not yet counted into the
+        # queue — it may be suspended on the pre-lock fair-share resolve with
+        # pending_lock free (issue #1971). Counting it keeps capacity LRU
+        # eviction and shutdown drain from treating the session as idle and
+        # closing it under the admitting turn.
+        return max(visible_pending_count, session.queued_request_count, session.admission_waiter_count)
     finally:
         session.pending_lock.release()
 
 
 def _cleanup_http_bridge_inflight_sessions_nowait(service: Any) -> dict[str, int]:
-    now = _service_time().monotonic()
+    now = clock_for(service).monotonic()
     stale_after_seconds = _http_bridge_stale_inflight_seconds()
     cleaned = 0
     stale = 0
@@ -366,10 +1728,11 @@ def _cleanup_http_bridge_inflight_sessions_nowait(service: Any) -> dict[str, int
         if type(exc).__name__ not in {"WouldBlock", "RuntimeError"}:
             raise
         for future in service._http_bridge_inflight_sessions.values():
-            started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
-            age_seconds = max(0.0, now - started_at) if isinstance(started_at, (int, float)) else 0.0
+            age_seconds = _http_bridge_inflight_age_seconds(future, now)
             oldest_age_seconds = max(oldest_age_seconds, int(age_seconds))
-            if isinstance(started_at, (int, float)) and age_seconds >= stale_after_seconds:
+            if _http_bridge_inflight_future_is_stale(
+                future, now=now, stale_after_seconds=stale_after_seconds
+            ) and not getattr(future, "_http_bridge_handoff", False):
                 stale += 1
         return {
             "cleaned": 0,
@@ -381,18 +1744,45 @@ def _cleanup_http_bridge_inflight_sessions_nowait(service: Any) -> dict[str, int
             current_future = service._http_bridge_inflight_sessions.get(key)
             if current_future is not future:
                 continue
-            started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR, None)
-            age_seconds = max(0.0, now - started_at) if isinstance(started_at, (int, float)) else 0.0
+            age_seconds = _http_bridge_inflight_age_seconds(future, now)
             oldest_age_seconds = max(oldest_age_seconds, int(age_seconds))
             cleanup_reason: str | None = None
-            is_stale = isinstance(started_at, (int, float)) and age_seconds >= stale_after_seconds
-            if is_stale:
+            is_stale = _http_bridge_inflight_future_is_stale(
+                future,
+                now=now,
+                stale_after_seconds=stale_after_seconds,
+            )
+            if is_stale and not getattr(future, "_http_bridge_handoff", False):
                 stale += 1
+            owner_task = getattr(future, _HTTP_BRIDGE_INFLIGHT_OWNER_TASK_ATTR, None)
+            owner_running = isinstance(owner_task, asyncio.Task) and not owner_task.done()
             if future.done():
-                cleanup_reason = "done"
+                # A settled marker stays registered while its exact owner
+                # finalizes the socket it still holds. Once that close exceeds
+                # the stale threshold the owner is wedged; reclaim the marker so
+                # it cannot pin capacity forever.
+                if owner_running:
+                    teardown_started_at = getattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, None)
+                    if teardown_started_at is None:
+                        teardown_started_at = now
+                        setattr(future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, now)
+                    if now - teardown_started_at < stale_after_seconds:
+                        continue
+                cleanup_reason = "owner_wedged" if owner_running else "done"
+            else:
+                if isinstance(owner_task, asyncio.Task) and owner_task.done():
+                    cleanup_reason = "owner_done"
             if cleanup_reason is None:
                 continue
-            service._http_bridge_inflight_sessions.pop(key, None)
+            if cleanup_reason == "owner_done" and not future.done():
+                _fail_http_bridge_inflight_marker_for_waiters(
+                    future,
+                    _http_bridge_startup_wait_timeout_error(
+                        "http_bridge_session_create",
+                        code="capacity_exhausted_active_sessions",
+                    ),
+                )
+            _pop_http_bridge_inflight_marker_locked(service, key)
             cleaned += 1
             if future.done() and not future.cancelled():
                 try:
@@ -569,13 +1959,15 @@ def _log_http_bridge_startup_wait_timeout(
     )
 
 
-def _http_bridge_precreated_retry_failure_error(exc: BaseException) -> tuple[int, str, str, str, str | None]:
+def _http_bridge_precreated_retry_failure_error(
+    exc: BaseException,
+) -> tuple[int, str, str, str, OpenAIErrorParam | None]:
     if isinstance(exc, ProxyResponseError):
         parsed = _parse_openai_error(exc.payload)
         code = _normalize_error_code(parsed.code if parsed else None, parsed.type if parsed else None)
         message = parsed.message if parsed and parsed.message else "HTTP bridge pre-created retry failed"
         error_type = parsed.type if parsed and parsed.type else "server_error"
-        error_param = parsed.param if parsed else None
+        error_param = parsed.param_state if parsed else None
         return exc.status_code, code, message, error_type, error_param
     if isinstance(exc, TimeoutError):
         return (
@@ -643,7 +2035,7 @@ def _normalize_http_bridge_error_event(
     error_code_value: str | None = None
     error_type_value: str | None = None
     error_message_value: str | None = None
-    error_param_value: str | None = None
+    error_param_value: OpenAIErrorParam | None = None
     explicit_error_code = False
     rate_limit_metadata: OpenAIErrorDetail = {}
 
@@ -651,7 +2043,7 @@ def _normalize_http_bridge_error_event(
         error_code_value = event.error.code
         error_type_value = event.error.type
         error_message_value = event.error.message
-        error_param_value = event.error.param
+        error_param_value = event.error.param_state
         if isinstance(error_code_value, str) and error_code_value.strip():
             explicit_error_code = True
     elif isinstance(payload, dict):
@@ -675,17 +2067,13 @@ def _normalize_http_bridge_error_event(
                 stripped = message_value.strip()
                 if stripped:
                     error_message_value = stripped
-            param_value = payload_error.get("param")
-            if isinstance(param_value, str):
-                stripped = param_value.strip()
-                if stripped:
-                    error_param_value = stripped
-
     if isinstance(payload, dict):
         raw_error = payload.get("error")
         if not isinstance(raw_error, dict):
             raw_error = _websocket_top_level_error_payload(payload)
         if isinstance(raw_error, dict):
+            if error_param_value is None and "param" in raw_error:
+                error_param_value = OpenAIErrorParam.from_mapping(cast(Mapping[str, JsonValue], raw_error))
             plan_type = raw_error.get("plan_type")
             if isinstance(plan_type, str):
                 rate_limit_metadata["plan_type"] = plan_type
@@ -705,7 +2093,7 @@ def _normalize_http_bridge_error_event(
         if request_state.error_message_override is not None:
             error_message_value = request_state.error_message_override
         if request_state.error_param_override is not None:
-            error_param_value = request_state.error_param_override
+            error_param_value = coerce_error_param(request_state.error_param_override)
 
     normalized_error_code = _normalize_error_code(error_code_value, error_type_value) or "upstream_error"
     if not explicit_error_code and normalized_error_code == "error":
@@ -730,6 +2118,57 @@ def _normalize_http_bridge_error_event(
     normalized_payload = parse_sse_data_json(normalized_event_block)
     parsed_event = parse_sse_event(normalized_event_block)
     return normalized_event_block, normalized_payload, parsed_event, "response.failed"
+
+
+class _HTTPBridgeEventQueue(asyncio.Queue[str | None]):
+    # Wake the speculative lookup without consuming a frame or the terminal sentinel.
+    idle_lookup_wakeup: asyncio.Future[None] | None = None
+
+    def put_nowait(self, item: str | None) -> None:
+        super().put_nowait(item)
+        self.signal_idle_lookup_wakeup()
+
+    def signal_idle_lookup_wakeup(self) -> None:
+        if self.idle_lookup_wakeup is not None and not self.idle_lookup_wakeup.done():
+            self.idle_lookup_wakeup.set_result(None)
+
+
+def _http_bridge_replay_progress(state: _WebSocketRequestState) -> tuple[object, ...]:
+    """Acknowledgement/progress markers that must not move between lookup and resend."""
+    return (
+        state.operation_persisted_response_id,
+        state.response_id,
+        state.response_event_count,
+        state.upstream_model_output_seen,
+        state.downstream_visible,
+    )
+
+
+def _http_bridge_idle_replay_has_progress(state: _WebSocketRequestState) -> bool:
+    return (
+        any(_http_bridge_replay_progress(state))
+        or state.latency_response_created_ms is not None
+        or bool(state.replay_downstream_response_id or state.deferred_reasoning_downstream_texts)
+        or (
+            state.event_queue is not None
+            and (
+                not state.event_queue.empty()
+                or bool(getattr(state.event_queue, "terminal_pending", False))
+                or bool(getattr(state.event_queue, "terminal_budget_exceeded", False))
+            )
+        )
+    )
+
+
+def _signal_http_bridge_idle_replay_progress(state: _WebSocketRequestState | None) -> None:
+    queue = state.event_queue if state is not None else None
+    if (
+        state is not None
+        and isinstance(queue, _HTTPBridgeEventQueue)
+        and queue.idle_lookup_wakeup is not None
+        and _http_bridge_idle_replay_has_progress(state)
+    ):
+        queue.signal_idle_lookup_wakeup()
 
 
 def _http_bridge_pending_state_is_stale(
@@ -828,6 +2267,14 @@ def _http_bridge_retry_circuit_attempt_selection_for_pending_requests(
         if attempt is None:
             continue
         attempt_seen = True
+        # A request still holding a verified safe replay must not be charged
+        # anywhere: in a mixed batch its attempt would otherwise be the sole
+        # selectable one (charging the recoverable request) or make the
+        # stranded request's failure look ambiguous. It still counts as a
+        # seen attempt, so a safe-only batch classifies as ineligible rather
+        # than absent — absent is what authorizes an unscoped strike.
+        if _http_bridge_request_state_holds_safe_replay(request_state):
+            continue
         if attempt.retry_circuit_failure_recorded:
             recorded_attempts.append(attempt)
             continue
@@ -855,11 +2302,69 @@ def _http_bridge_retry_circuit_attempt_selection_for_pending_requests(
             if not any(candidate is attempt for candidate in unique_attempts):
                 unique_attempts.append(attempt)
         if unique_attempts:
+            probe_claim = None
+            if len(unique_attempts) == 1:
+                for request_state in request_states:
+                    if getattr(request_state, "response_create_attempt", None) is unique_attempts[0]:
+                        probe_claim = _HTTPBridgeRetryCircuitProbeClaim.capture(request_state)
+                        break
             return _HTTPBridgeRetryCircuitAttemptSelection(
                 kind=kind,
                 attempts=tuple(unique_attempts),
+                probe_claim=probe_claim,
             )
     return _HTTPBridgeRetryCircuitAttemptSelection(kind="ineligible" if attempt_seen else "absent")
+
+
+def _http_bridge_continuity_bound_without_safe_replay(request_state: _WebSocketRequestState) -> bool:
+    """Return whether retrying would require replaying an unsafe continuation."""
+    if request_state.previous_response_id is not None:
+        return not _http_bridge_request_state_holds_safe_replay(request_state)
+    return request_state.hard_continuity_anchor and not _http_bridge_request_state_holds_safe_replay(request_state)
+
+
+def _http_bridge_request_state_holds_safe_replay(request_state: Any) -> bool:
+    """Whether the request still holds a verified safe replay to protect.
+
+    Holding one means the proof fields are set AND the one permitted replay is
+    still available. ``_retry_http_bridge_request_on_fresh_upstream`` leaves
+    the proof fields in place after consuming the replay, so a request whose
+    permitted replay already failed is stranded like any other: it must strike
+    the circuit and must not keep an abandonment from settling it. The same
+    retry path also refuses a request that has observed a response event, so a
+    started response holds no replay either — counting it would leave the
+    circuit cooling for its full backoff after a successful abandonment, for a
+    replay that can never dispatch.
+    """
+    return bool(
+        getattr(request_state, "fresh_upstream_request_is_retry_safe", False)
+        and getattr(request_state, "fresh_upstream_request_text", None)
+        and getattr(request_state, "replay_count", 0) == 0
+        and getattr(request_state, "response_event_count", 0) == 0
+        # A deferred-reasoning prelude marks the response started without
+        # counting a response event, and a started response cannot replay.
+        and not getattr(request_state, "upstream_model_output_seen", False)
+    )
+
+
+def _http_bridge_abandonment_may_settle_circuit(request_states: Iterable[Any]) -> bool:
+    """Return whether this abandonment may settle the retry circuit with it.
+
+    The circuit must survive exactly one thing: a request that still holds a
+    safe replay. That replay claims the circuit's generation at dispatch
+    (#1863), so clearing the circuit under it removes the fence it depends on.
+    Every other case is a cooldown backing off a cause this abandonment just
+    removed — anchored or not. Requiring every state to also be
+    continuity-bound let an unanchored full-resend request, which has no
+    replay to protect, block the settle and keep the key cooling for its full
+    backoff after the anchor was already gone.
+
+    An empty set therefore settles. Terminal notification drains
+    ``pending_requests`` before retirement, so the funnels routinely reach here
+    with a pre-drain count and no states at all; nothing is holding the
+    generation.
+    """
+    return not any(_http_bridge_request_state_holds_safe_replay(state) for state in request_states if state is not None)
 
 
 def _http_bridge_session_has_admission_waiter(session: object | None) -> bool:
@@ -871,6 +2376,30 @@ def _http_bridge_session_has_visible_requests(session: "_HTTPBridgeSession") -> 
     return session.queued_request_count > 0 or any(
         _http_bridge_request_counts_against_queue(request_state) for request_state in session.pending_requests
     )
+
+
+_HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "http_bridge_claim_owner_check", default=None
+)
+
+
+async def _claim_durable_http_bridge_session_for_marker(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    inflight_future: Any,
+    created_session: "_HTTPBridgeSession",
+    **claim_kwargs: Any,
+) -> None:
+    owner_check = (
+        None
+        if inflight_future is None
+        else (lambda: service._http_bridge_inflight_sessions.get(key) is inflight_future)
+    )
+    token = _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.set(owner_check)
+    try:
+        await service._claim_durable_http_bridge_session(created_session, **claim_kwargs)
+    finally:
+        _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.reset(token)
 
 
 async def _raise_if_http_bridge_creation_superseded(
@@ -888,8 +2417,10 @@ async def _raise_if_http_bridge_creation_superseded(
     closes this session without releasing the winner's row.
     """
     async with service._http_bridge_lock:
-        superseded = service._http_bridge_inflight_sessions.get(key) is not inflight_future
-    if superseded:
+        current_future = service._http_bridge_inflight_sessions.get(key)
+        superseded = current_future is not inflight_future
+        aborted = current_future is inflight_future and not _http_bridge_inflight_creation_can_register(inflight_future)
+    if superseded or aborted:
         raise _http_bridge_startup_wait_timeout_error(
             "http_bridge_session_registration",
             code="capacity_exhausted_active_sessions",
@@ -903,6 +2434,7 @@ async def _settle_failed_http_bridge_creation(
     inflight_future: Any,
     created_session: "_HTTPBridgeSession | None",
     exc: BaseException,
+    retain_current_marker: bool = False,
 ) -> bool:
     """Retire a failed creation and report whether another session replaced it.
 
@@ -914,14 +2446,17 @@ async def _settle_failed_http_bridge_creation(
     async with service._http_bridge_lock:
         current_future = service._http_bridge_inflight_sessions.get(key)
         replacement_in_flight = current_future is not None and current_future is not inflight_future
-        if current_future is inflight_future:
-            service._http_bridge_inflight_sessions.pop(key, None)
-            if inflight_future is not None and not inflight_future.done():
+        if current_future is not None and current_future is inflight_future:
+            if retain_current_marker and not hasattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR):
+                setattr(inflight_future, _HTTP_BRIDGE_INFLIGHT_TEARDOWN_STARTED_AT_ATTR, clock_for(service).monotonic())
+            if not inflight_future.done():
                 if isinstance(exc, asyncio.CancelledError):
                     inflight_future.cancel()
                 else:
                     inflight_future.set_exception(exc)
                     inflight_future.exception()
+            if not retain_current_marker:
+                _pop_http_bridge_inflight_marker_locked(service, key)
         registered_session = service._http_bridge_sessions.get(key)
         # A replacement that has claimed but not yet published its session is
         # just as much the winner as a registered one: releasing here would
@@ -966,6 +2501,152 @@ async def _settle_failed_http_bridge_creation(
         return superseded
 
 
+async def _release_failed_http_bridge_creation_marker(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    *,
+    inflight_future: Any,
+) -> None:
+    async with service._http_bridge_lock:
+        if service._http_bridge_inflight_sessions.get(key) is inflight_future:
+            _pop_http_bridge_inflight_marker_locked(service, key)
+
+
+async def _settle_and_close_failed_http_bridge_creation(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    *,
+    inflight_future: Any,
+    created_session: "_HTTPBridgeSession | None",
+    session_registered: bool,
+    exc: BaseException,
+) -> asyncio.CancelledError | None:
+    async def settle_and_close() -> None:
+        retain_marker = created_session is not None and not session_registered
+        superseded = await _settle_failed_http_bridge_creation(
+            service,
+            key,
+            inflight_future=inflight_future,
+            created_session=created_session,
+            exc=exc,
+            retain_current_marker=retain_marker,
+        )
+        try:
+            if retain_marker:
+                await service._close_http_bridge_session(created_session, release_durable_session=not superseded)
+        finally:
+            if retain_marker:
+                await _release_failed_http_bridge_creation_marker(service, key, inflight_future=inflight_future)
+
+    return await _await_cleanup_deferring_cancellation(settle_and_close(), scheduler=scheduler_for(service))
+
+
+async def _release_http_bridge_session_durable_lease_resources(
+    service: Any,
+    session: "_HTTPBridgeSession",
+) -> bool:
+    durable_session_id = getattr(session, "durable_session_id", None)
+    durable_owner_epoch = getattr(session, "durable_owner_epoch", None)
+    durable_release_allowed = _http_bridge_durable_release_allowed(service, session)
+    durable_release_succeeded = durable_owner_epoch is None
+    durable_release_confirmed_unowned = durable_session_id is None or durable_owner_epoch is None
+    if durable_release_allowed:
+        instance_id = _service_get_settings().http_responses_session_bridge_instance_id
+        try:
+            released = await service._durable_bridge.release_live_session(
+                session_id=durable_session_id,
+                instance_id=instance_id,
+                owner_epoch=durable_owner_epoch,
+                draining=shutdown_state.is_bridge_drain_active(),
+            )
+            # Fenced releases return the current owner snapshot, while a
+            # missing row returns None. Only an ownerless snapshot (or a
+            # missing row) means this generation no longer owns a durable lease
+            # for fence retirement; a successor-owned snapshot also confirms
+            # this generation cannot release the row on retry.
+            released_owner_instance_id = getattr(released, "owner_instance_id", None)
+            released_owner_epoch = getattr(released, "owner_epoch", None)
+            durable_release_succeeded = released is None or released_owner_instance_id is None
+            durable_release_confirmed_unowned = durable_release_succeeded or (
+                released_owner_instance_id != instance_id
+                or (released_owner_epoch is not None and released_owner_epoch != durable_owner_epoch)
+            )
+        except (asyncio.CancelledError, Exception):
+            logger.warning("Failed to release durable HTTP bridge session", exc_info=True)
+    # Closing a generation retires its process-local denial slot as well as
+    # its routing aliases. Keep pinned requests fenced; the owner helper marks
+    # those entries superseded and lets their final pin release remove them.
+    # A deliberately retained lease or a failed/fenced release still belongs
+    # to a live durable owner, so its fence must remain for a successor.
+    if durable_release_succeeded:
+        owner_key = durable_session_id if durable_session_id is not None else f"local:{id(session)}"
+        pending_denied_response_ids = tuple(getattr(session, "denied_proxy_injected_anchor_cleanup_pending", ()))
+        _forget_http_bridge_denied_anchor_fence_owner(
+            service,
+            owner_key,
+            owner_epoch=durable_owner_epoch,
+            preserve_response_ids=pending_denied_response_ids,
+        )
+        _retire_http_bridge_denied_anchor_predecessors_after_durable_clear(
+            service,
+            owner_key,
+            owner_epoch=durable_owner_epoch,
+            preserve_response_ids=pending_denied_response_ids,
+        )
+    return durable_release_confirmed_unowned
+
+
+async def _release_http_bridge_session_durable_lease(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    request_state: "_WebSocketRequestState | None" = None,
+) -> None:
+    """Release a deferred durable session lease after pre-dispatch rollback."""
+
+    async def release() -> None:
+        released_unowned = False
+        try:
+            released_unowned = await _release_http_bridge_session_durable_lease_resources(service, session)
+        finally:
+            async with service._http_bridge_lock:
+                session.durable_session_release_in_progress = False
+                if getattr(session, "durable_session_release_task", None) is asyncio.current_task():
+                    session.durable_session_release_task = None
+                if released_unowned and not _has_pending_durable_session_release_owners(session):
+                    session.pending_durable_session_release = False
+                close_task = getattr(session, "resource_close_task", None)
+                if (
+                    service._http_bridge_detached_sessions.get(id(session)) is session
+                    and (close_task is None or close_task.done())
+                    and not getattr(session, "durable_session_release_in_progress", False)
+                    and not _http_bridge_session_has_account_lease_releases(session)
+                    and not getattr(session, "pending_durable_session_release", False)
+                    and not _has_pending_durable_session_release_owners(session)
+                ):
+                    service._http_bridge_detached_sessions.pop(id(session), None)
+
+    async with service._http_bridge_lock:
+        _clear_pending_durable_session_release_owner(session, request_state)
+        if not getattr(session, "pending_durable_session_release", False):
+            return
+        if _has_pending_durable_session_release_owners(session):
+            return
+        existing_release = getattr(session, "durable_session_release_task", None)
+        if existing_release is not None and not existing_release.done():
+            release_task = existing_release
+        else:
+            session.durable_session_release_in_progress = True
+            release_task = scheduler_for(service).create_task(
+                release(),
+                name=f"http-bridge-durable-lease-release-{_hash_identifier(session.key.affinity_key)}",
+            )
+            session.durable_session_release_task = release_task
+    _, cancellation = await _await_task_deferring_cancellation(release_task)
+    if cancellation is not None:
+        raise cancellation
+
+
 async def _close_http_bridge_session_resources(
     service: Any,
     session: "_HTTPBridgeSession",
@@ -980,23 +2661,26 @@ async def _close_http_bridge_session_resources(
     else:
         await service._unregister_http_bridge_turn_states(session)
         await service._unregister_http_bridge_previous_response_ids(session)
-    account_lease = getattr(session, "account_lease", None)
-    try:
-        await service._load_balancer.release_account_lease(account_lease)
-    except Exception:
-        logger.warning("Failed to release HTTP bridge account lease during close", exc_info=True)
-    finally:
-        session.account_lease = None
-    if release_durable_session and _http_bridge_durable_release_allowed(service, session):
+    # Release only the current session lease before durable teardown, reader
+    # cancellation, and socket close. Retained handles are drained under
+    # ``pending_lock`` at the pending-settlement boundary so a wedged lock
+    # holder cannot stall socket or durable release.
+    (
+        had_current_lease,
+        attempted_lease_ids,
+        failed_account_leases,
+    ) = await _release_current_http_bridge_session_account_lease(service, session)
+    if release_durable_session and not _has_pending_durable_session_release_owners(session):
+        if hasattr(session, "durable_session_release_in_progress"):
+            session.durable_session_release_in_progress = True
         try:
-            await service._durable_bridge.release_live_session(
-                session_id=session.durable_session_id,
-                instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                owner_epoch=session.durable_owner_epoch,
-                draining=shutdown_state.is_bridge_drain_active(),
-            )
-        except Exception:
-            logger.warning("Failed to release durable HTTP bridge session", exc_info=True)
+            released_unowned = await _release_http_bridge_session_durable_lease_resources(service, session)
+        finally:
+            if hasattr(session, "durable_session_release_in_progress"):
+                session.durable_session_release_in_progress = False
+        if released_unowned and not _has_pending_durable_session_release_owners(session):
+            if hasattr(session, "pending_durable_session_release"):
+                session.pending_durable_session_release = False
     upstream_reader = session.upstream_reader
     if upstream_reader is not None:
         if upstream_reader is asyncio.current_task():
@@ -1006,6 +2690,7 @@ async def _close_http_bridge_session_resources(
                 upstream_reader,
                 label="http bridge upstream reader",
                 cleanup_tasks=service._background_cleanup_tasks,
+                scheduler=scheduler_for(service),
             )
             if session.upstream_reader is upstream_reader:
                 session.upstream_reader = None
@@ -1013,6 +2698,14 @@ async def _close_http_bridge_session_resources(
         await session.upstream.close()
     except Exception:
         logger.debug("Failed to close HTTP bridge upstream websocket", exc_info=True)
+    await _drain_http_bridge_session_pending_account_leases(
+        service,
+        session,
+        had_current_lease=had_current_lease,
+        attempted_lease_ids=attempted_lease_ids,
+        failed_account_leases=failed_account_leases,
+        release_none_when_empty=True,
+    )
     pending_requests = getattr(session, "pending_requests", None)
     pending_lock = getattr(session, "pending_lock", None)
     response_create_gate = getattr(session, "response_create_gate", None)
@@ -1056,8 +2749,51 @@ async def _close_http_bridge_session(
         if existing is not None and (
             not existing.done() or (not existing.cancelled() and existing.exception() is None)
         ):
+            if not existing.done():
+                return existing
+            if _http_bridge_session_has_account_lease_releases(session):
+                created = scheduler_for(service).create_task(
+                    _release_http_bridge_session_account_leases(
+                        service,
+                        session,
+                        release_none_when_empty=False,
+                    ),
+                    name=f"http-bridge-account-lease-retry-{_hash_identifier(session.key.affinity_key)}",
+                )
+                session.resource_close_task = created
+                return created
+            if (
+                release_durable_session
+                and getattr(session, "pending_durable_session_release", False)
+                and not _has_pending_durable_session_release_owners(session)
+            ):
+                existing_release = getattr(session, "durable_session_release_task", None)
+                if existing_release is not None and not existing_release.done():
+                    session.resource_close_task = existing_release
+                    return existing_release
+
+                async def retry_durable_release() -> None:
+                    released_unowned = False
+                    try:
+                        released_unowned = await _release_http_bridge_session_durable_lease_resources(service, session)
+                    finally:
+                        async with service._http_bridge_lock:
+                            session.durable_session_release_in_progress = False
+                            if getattr(session, "durable_session_release_task", None) is asyncio.current_task():
+                                session.durable_session_release_task = None
+                            if released_unowned and not _has_pending_durable_session_release_owners(session):
+                                session.pending_durable_session_release = False
+
+                session.durable_session_release_in_progress = True
+                created = scheduler_for(service).create_task(
+                    retry_durable_release(),
+                    name=f"http-bridge-durable-lease-retry-{_hash_identifier(session.key.affinity_key)}",
+                )
+                session.durable_session_release_task = created
+                session.resource_close_task = created
+                return created
             return existing
-        created = asyncio.create_task(
+        created = scheduler_for(service).create_task(
             _close_http_bridge_session_resources(
                 service,
                 session,
@@ -1078,16 +2814,40 @@ async def _close_http_bridge_session(
         async with service._http_bridge_lock:
             close_task = resource_close_task()
     _, cancellation = await _await_task_deferring_cancellation(close_task)
+
     # Detached generations remain capacity owners until resource closure ends.
     # Finalize that ownership here so direct error-recovery closes and bounded
-    # background closes cannot drift into different lifecycles.
-    if turn_state_lock_held:
-        if service._http_bridge_detached_sessions.get(id(session)) is session:
-            service._http_bridge_detached_sessions.pop(id(session), None)
-    else:
-        async with service._http_bridge_lock:
-            if service._http_bridge_detached_sessions.get(id(session)) is session:
+    # background closes cannot drift into different lifecycles. This update is
+    # independently owned because cancellation can begin while its lock waits.
+    async def finalize_detached_ownership() -> None:
+        if turn_state_lock_held:
+            if (
+                service._http_bridge_detached_sessions.get(id(session)) is session
+                and session.resource_close_task is close_task
+                and not getattr(session, "durable_session_release_in_progress", False)
+                and not _http_bridge_session_has_account_lease_releases(session)
+                and not getattr(session, "pending_durable_session_release", False)
+                and not _has_pending_durable_session_release_owners(session)
+            ):
                 service._http_bridge_detached_sessions.pop(id(session), None)
+        else:
+            async with service._http_bridge_lock:
+                if (
+                    service._http_bridge_detached_sessions.get(id(session)) is session
+                    and session.resource_close_task is close_task
+                    and not getattr(session, "durable_session_release_in_progress", False)
+                    and not _http_bridge_session_has_account_lease_releases(session)
+                    and not getattr(session, "pending_durable_session_release", False)
+                    and not _has_pending_durable_session_release_owners(session)
+                ):
+                    service._http_bridge_detached_sessions.pop(id(session), None)
+
+    ownership_task = scheduler_for(service).create_task(
+        finalize_detached_ownership(),
+        name=f"http-bridge-detached-finalize-{_hash_identifier(session.key.affinity_key)}",
+    )
+    _, ownership_cancellation = await _await_task_deferring_cancellation(ownership_task)
+    cancellation = cancellation or ownership_cancellation
     if cancellation is not None:
         raise cancellation
 
@@ -1101,21 +2861,17 @@ async def _close_http_bridge_session_bounded(
     if session.upstream_reader is asyncio.current_task():
         session.upstream_reader = None
 
-    close_task = asyncio.create_task(
+    close_task = scheduler_for(service).create_task(
         service._close_http_bridge_session(session),
         name=f"http-bridge-close-{_hash_identifier(session.key.affinity_key)}",
     )
 
     def track_after_interruption(*, interruption: str) -> None:
-        if close_task.done():
-            return
-        service._background_cleanup_tasks.add(close_task)
-
         def close_done(done_task: asyncio.Task[None]) -> None:
-            service._background_cleanup_tasks.discard(done_task)
             try:
                 done_task.result()
             except asyncio.CancelledError:
+                service._http_bridge_background_cleanup_failed = True
                 logger.warning(
                     "http_bridge_session_close_cancelled_after_%s reason=%s bridge_kind=%s "
                     "bridge_key=%s account_id=%s model=%s",
@@ -1126,7 +2882,8 @@ async def _close_http_bridge_session_bounded(
                     session.account.id,
                     session.request_model,
                 )
-            except Exception:
+            except BaseException:
+                service._http_bridge_background_cleanup_failed = True
                 logger.warning(
                     "http_bridge_session_close_failed_after_%s reason=%s bridge_kind=%s "
                     "bridge_key=%s account_id=%s model=%s",
@@ -1138,13 +2895,23 @@ async def _close_http_bridge_session_bounded(
                     session.request_model,
                     exc_info=True,
                 )
+            finally:
+                service._background_cleanup_tasks.discard(done_task)
 
+        if close_task.done():
+            close_done(close_task)
+            return
+        service._background_cleanup_tasks.add(close_task)
         close_task.add_done_callback(close_done)
 
     try:
-        await asyncio.wait_for(
-            asyncio.shield(close_task),
+        # Not ``wait_for(shield(...))``: ``close_task`` is the shared
+        # per-session resource owner, and 3.14's shield leaks a done-callback
+        # onto it for every waiter that times out or is cancelled.
+        await wait_on_shared_future(
+            close_task,
             timeout=_HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS,
+            scheduler=scheduler_for(service),
         )
     except TimeoutError:
         track_after_interruption(interruption="timeout")
@@ -1172,6 +2939,43 @@ async def _close_http_bridge_session_bounded(
             session.request_model,
             exc_info=True,
         )
+
+
+def _prune_http_bridge_sessions_locked(service: Any) -> list["_HTTPBridgeSession"]:
+    now = clock_for(service).monotonic()
+    stale_keys: list[_HTTPBridgeSessionKey] = []
+    for key, session in service._http_bridge_sessions.items():
+        if _http_bridge_session_has_admission_waiter(session):
+            continue
+        if session.handoff_in_progress:
+            continue
+        if session.closed:
+            stale_keys.append(key)
+            continue
+        if getattr(session, "unanchored_reservation_id", None) is not None:
+            continue
+        pending_count = service._http_bridge_pending_count_nowait(session, context="idle_prune")
+        if pending_count is None:
+            continue
+        if pending_count:
+            continue
+        if now - session.last_used_at < session.idle_ttl_seconds:
+            continue
+        stale_keys.append(key)
+    sessions_to_close: list[_HTTPBridgeSession] = []
+    for key in stale_keys:
+        session = service._detach_http_bridge_session_locked(key)
+        if session is not None:
+            _log_http_bridge_event(
+                "evict_idle",
+                key,
+                account_id=session.account.id,
+                model=session.request_model,
+                cache_key_family=key.affinity_kind,
+                model_class=_extract_model_class(session.request_model) if session.request_model else None,
+            )
+            sessions_to_close.append(session)
+    return sessions_to_close
 
 
 def _http_bridge_models_compatible(existing_model: str | None, request_model: str | None) -> bool:
@@ -1447,6 +3251,16 @@ def _http_bridge_session_retiring_with_visible_requests(session: "_HTTPBridgeSes
     )
 
 
+def _http_bridge_retiring_on_detach(session: "_HTTPBridgeSession") -> bool:
+    """Flag an inactive bridge with owned work to drain before closure."""
+    if not _http_bridge_session_account_active(session) and (
+        _http_bridge_session_has_visible_requests(session) or session.unanchored_reservation_id is not None
+    ):
+        session.upstream_control.reconnect_requested = True
+        session.upstream_control.retire_after_drain = True
+    return _http_bridge_session_retiring_with_visible_requests(session)
+
+
 def _http_bridge_payload_looks_like_full_resend(payload: ResponsesRequest) -> bool:
     input_value = payload.input
     if isinstance(input_value, str):
@@ -1471,6 +3285,26 @@ def _preferred_http_bridge_reconnect_turn_state(session: "_HTTPBridgeSession") -
     ):
         return session.downstream_turn_state
     return session.upstream_turn_state
+
+
+def _http_bridge_reconnect_turn_state(
+    session: "_HTTPBridgeSession",
+    account_id: str,
+    owner_rebind_affinity: _AffinityPolicy | None,
+) -> str | None:
+    """Return the turn state the replacement handshake for ``account_id`` may carry.
+
+    The turn state was learned from the retired socket and belongs to the
+    account that issued it. Only a reconnect to that same account offers it
+    again; a replacement account (or an owner rebind) opens its socket with no
+    turn state -- the same condition under which the reconnect clears the
+    session's turn state once the replacement socket is open, so the handshake
+    cannot leak what the session-side cleanup is about to drop
+    (``responses-api-compat``: "Cross-account bridge retries clear turn-state").
+    """
+    if owner_rebind_affinity is not None or account_id != session.account.id:
+        return None
+    return _preferred_http_bridge_reconnect_turn_state(session)
 
 
 def _http_bridge_turn_state_alias_key(turn_state: str, api_key_id: str | None) -> tuple[str, str | None]:
@@ -1536,7 +3370,17 @@ def _http_bridge_session_account_active(session: "_HTTPBridgeSession") -> bool:
     # per-request database reads). Cross-replica freshness comes from the
     # `account_routing` cache-invalidation namespace refreshing the routing
     # availability snapshot behind is_account_routing_unavailable().
-    return session.account.status == AccountStatus.ACTIVE and not is_account_routing_unavailable(session.account.id)
+    deactivation_reason = getattr(session.account, "deactivation_reason", None)
+    return (
+        session.account.status in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
+        and not reauth_reason_blocks_routing(deactivation_reason)
+        and not reauth_account_is_routing_blocked(
+            session.account.status,
+            deactivation_reason,
+            session.access_token_expires_at,
+        )
+        and not is_account_routing_unavailable(session.account.id)
+    )
 
 
 def _http_bridge_session_reusable_for_request(
@@ -1736,6 +3580,7 @@ def _make_http_bridge_session_key(
     allow_forwarded_affinity_headers: bool = False,
     forwarded_affinity_kind: str | None = None,
     forwarded_affinity_key: str | None = None,
+    synthesized_turn_state: str | None = None,
 ) -> _HTTPBridgeSessionKey:
     forwarded_key = (
         _forwarded_http_bridge_session_key(
@@ -1748,12 +3593,21 @@ def _make_http_bridge_session_key(
         else None
     )
     if forwarded_key is not None:
+        if (
+            synthesized_turn_state is not None
+            and forwarded_key.affinity_kind == "turn_state_header"
+            and forwarded_key.affinity_key == synthesized_turn_state
+        ):
+            # Signed provenance from the origin flags the receiver's key too;
+            # otherwise the generated-turn-state guards never see it.
+            return replace(forwarded_key, synthesized_turn_state=True)
         return forwarded_key
     turn_state_key = _sticky_key_from_turn_state_header(headers)
     if turn_state_key is not None:
         affinity_key = turn_state_key
         affinity_kind = "turn_state_header"
         strength: Literal["hard", "soft"] = "hard"
+        key_synthesized_turn_state = turn_state_key == synthesized_turn_state
     elif (thread_key := _codex_backend_identity(headers).thread_selection_key) is not None:
         # prompt_cache_key is intentionally shared by current Codex root trees.
         # The thread key is canonical identity; once a bridge exists it is hard
@@ -1761,6 +3615,7 @@ def _make_http_bridge_session_key(
         affinity_key = thread_key
         affinity_kind = "thread_header"
         strength = "hard"
+        key_synthesized_turn_state = False
     else:
         session_key = _sticky_key_from_session_header(headers)
         if session_key is not None:
@@ -1776,15 +3631,23 @@ def _make_http_bridge_session_key(
             affinity_key = session_header_key.affinity_key
             affinity_kind = "session_header"
             strength = "hard"
+            key_synthesized_turn_state = False
         else:
-            affinity_key = affinity.key or request_id
-            affinity_kind = affinity.kind.value if affinity.kind is not None else "request"
+            inferred_key = (
+                inferred_http_bridge_key(payload) if payload.conversation or explicit_prompt_cache_key is None else None
+            )
+            affinity_key = inferred_key or affinity.key or request_id
+            affinity_kind = (
+                "prompt_cache" if inferred_key else affinity.kind.value if affinity.kind is not None else "request"
+            )
             strength = "soft"
+            key_synthesized_turn_state = False
     return _HTTPBridgeSessionKey(
         affinity_kind=affinity_kind,
         affinity_key=affinity_key,
         api_key_id=api_key.id if api_key is not None else None,
         strength=strength,
+        synthesized_turn_state=key_synthesized_turn_state,
     )
 
 
@@ -2064,10 +3927,11 @@ def _cancel_and_track_cancelled_task(
     label: str,
     cleanup_tasks: set[asyncio.Task[None]] | None,
     cancel_task: bool = True,
+    scheduler: Scheduler = REAL_SCHEDULER,
 ) -> None:
     if cancel_task:
         task.cancel()
-    cleanup_task = asyncio.create_task(_drain_cancelled_task(task), name=f"cancelled-task-cleanup-{label}")
+    cleanup_task = scheduler.create_task(_drain_cancelled_task(task), name=f"cancelled-task-cleanup-{label}")
     if cleanup_tasks is not None:
         cleanup_tasks.add(cleanup_task)
         cleanup_task.add_done_callback(cleanup_tasks.discard)
@@ -2080,6 +3944,7 @@ async def _await_cancelled_task(
     label: str,
     cancel: bool = True,
     cleanup_tasks: set[asyncio.Task[None]] | None = None,
+    scheduler: Scheduler = REAL_SCHEDULER,
 ) -> bool:
     effective_timeout = max(float(timeout_seconds), 0.0)
     remaining_drain_timeout = shutdown_state.remaining_drain_timeout_seconds()
@@ -2092,19 +3957,31 @@ async def _await_cancelled_task(
         try:
             await asyncio.sleep(0)
         except asyncio.CancelledError:
-            _cancel_and_track_cancelled_task(task, label=label, cleanup_tasks=cleanup_tasks)
+            _cancel_and_track_cancelled_task(task, label=label, cleanup_tasks=cleanup_tasks, scheduler=scheduler)
             raise
     if cancel:
         task.cancel()
     try:
-        done, _ = await asyncio.wait({task}, timeout=effective_timeout)
+        done, _ = await scheduler.wait({task}, timeout=effective_timeout)
     except asyncio.CancelledError:
         if not task.done():
-            _cancel_and_track_cancelled_task(task, label=label, cleanup_tasks=cleanup_tasks, cancel_task=False)
+            _cancel_and_track_cancelled_task(
+                task,
+                label=label,
+                cleanup_tasks=cleanup_tasks,
+                cancel_task=False,
+                scheduler=scheduler,
+            )
         raise
     if task not in done:
         logger.warning("Timed out waiting for %s cancellation", label)
-        _cancel_and_track_cancelled_task(task, label=label, cleanup_tasks=cleanup_tasks, cancel_task=False)
+        _cancel_and_track_cancelled_task(
+            task,
+            label=label,
+            cleanup_tasks=cleanup_tasks,
+            cancel_task=False,
+            scheduler=scheduler,
+        )
         return False
     try:
         task.result()
@@ -2161,8 +4038,19 @@ async def _release_http_bridge_unanchored_handoffs_for_request(
         # sweep runs. Reconsider every detached generation so marker ordering
         # cannot leave a fully drained predecessor owning a socket and cap slot.
         detached_sessions = tuple(service._http_bridge_detached_sessions.values())
-    for session in detached_sessions:
-        await service._retire_http_bridge_after_drain_if_ready(session)
+    deadline = clock_for(service).monotonic() + _HTTP_BRIDGE_DETACHED_RETIRE_LOCK_WAIT_SECONDS
+    for index, session in enumerate(detached_sessions):
+        remaining = deadline - clock_for(service).monotonic()
+        if remaining <= 0:
+            logger.warning(
+                "Detached HTTP bridge retire sweep deadline exhausted: skipped_sessions=%d",
+                len(detached_sessions) - index,
+            )
+            break
+        await service._retire_http_bridge_after_drain_if_ready(
+            session,
+            lock_wait_timeout_seconds=remaining,
+        )
 
 
 def _track_alias_registration(session: _HTTPBridgeSession, alias: str, *, turn_state: bool) -> int:
@@ -2216,6 +4104,7 @@ async def _persist_http_bridge_turn_state_alias(
             async with service._http_bridge_lock:
                 if session.turn_state_alias_registration_generations.get(turn_state) == registration_generation:
                     session.turn_state_alias_registration_generations.pop(turn_state, None)
+                    session.synthesized_downstream_turn_state_aliases.discard(turn_state)
         return None, None
     if registered == DurableBridgeAliasRegistration.REGISTERED:
         return registered, receipt
@@ -2225,6 +4114,7 @@ async def _persist_http_bridge_turn_state_alias(
         if session.turn_state_alias_registration_generations.get(turn_state) != registration_generation:
             return None, receipt
         session.turn_state_alias_registration_generations.pop(turn_state, None)
+        session.synthesized_downstream_turn_state_aliases.discard(turn_state)
         if local_alias_was_published:
             session.downstream_turn_state_aliases.discard(turn_state)
             if session.downstream_turn_state == turn_state:
@@ -2504,7 +4394,7 @@ async def _reconcile_durable_http_bridge_ownership(service: _HTTPBridgeServicePr
 
     current_instance = _service_get_settings().http_responses_session_bridge_instance_id
     lease_ttl_seconds = _http_bridge_durable_lease_ttl_seconds()
-    now = _service_time().monotonic()
+    now = clock_for(service).monotonic()
     async with service._http_bridge_lock:
         candidates = [
             (key, session)
@@ -2667,7 +4557,17 @@ def _build_http_bridge_prewarm_text(text_data: str) -> str | None:
 
 
 def _http_bridge_prewarm_enabled(settings: Any) -> bool:
-    """Prewarm eligibility is the ``prewarm_enabled`` flag alone.
+    """Prewarm eligibility is the ``prewarm_enabled`` switch alone.
+
+    M3 codex prewarm: the switch is dashboard-managed, and it is folded into
+    ``settings`` before this is called. ``settings`` is the proxy service facade
+    value (``_service_get_settings()``), which applies the request-bound
+    dashboard overlay: the field is in ``DASHBOARD_OVERRIDE_SETTINGS``, so a
+    non-NULL ``dashboard_settings`` column has already won over the deprecated
+    ``CODEX_LB_*`` env alias by the time this reads it. Outside a bound request
+    context (startup, schedulers, unit tests) the env alias applies, and then
+    the code default (off) -- the same precedence ``resolve_inheritable``
+    applies for the settings API's provenance.
 
     The canary percent and allow/deny cohort scaffolding was one-time
     rollout tooling retired by ``reduce-settings-surface-phase-4``.
@@ -2774,6 +4674,9 @@ def _http_bridge_should_attempt_local_previous_response_recovery(exc: ProxyRespo
     raw_code = code_value.strip() if isinstance(code_value, str) and code_value.strip() else None
     type_value = error.get("type")
     error_type = type_value.strip() if isinstance(type_value, str) and type_value.strip() else None
+    param_state = OpenAIErrorParam.from_mapping(cast(Mapping[str, JsonValue], error))
+    if param_state.malformed:
+        return False
     # Normalize like the websocket rewrite path (#1818): upstream frames may
     # carry the classifiable code only in ``type`` (or omit both code and
     # param on the terse previous-response rejection), and a raw read would
@@ -2787,18 +4690,35 @@ def _http_bridge_should_attempt_local_previous_response_recovery(exc: ProxyRespo
     }:
         return True
     if code in {"stream_incomplete", "stream_idle_timeout", "upstream_request_timeout"}:
-        # Recovery-first server mode permits exactly one anchored retry on a
-        # fresh upstream socket. This keeps Codex unchanged; delivery remains
-        # at-least-once because upstream acceptance is ambiguous.
-        return _service_get_settings().http_responses_session_bridge_ambiguous_continuation_recovery_mode in {
-            "server_anchored_replay_once",
-            "server_indefinite_recovery",
-        }
-    param_value = error.get("param")
-    param = param_value.strip() if isinstance(param_value, str) and param_value.strip() else None
+        # An ambiguous transport failure is never locally recoverable: upstream
+        # may already have accepted the anchored request, and there is no
+        # idempotency or status endpoint to prove otherwise. Fail closed.
+        return False
     message_value = error.get("message")
     message = message_value.strip() if isinstance(message_value, str) and message_value.strip() else None
-    return _is_previous_response_not_found_error(code=code, param=param, message=message)
+    return _is_previous_response_not_found_error(code=code, param=param_state, message=message)
+
+
+def _http_bridge_is_explicit_previous_response_rejection(exc: ProxyResponseError) -> bool:
+    payload = exc.payload
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False
+    code_value = error.get("code")
+    raw_code = code_value.strip() if isinstance(code_value, str) and code_value.strip() else None
+    type_value = error.get("type")
+    error_type = type_value.strip() if isinstance(type_value, str) and type_value.strip() else None
+    param_state = OpenAIErrorParam.from_mapping(cast(Mapping[str, JsonValue], error))
+    if param_state.malformed:
+        return False
+    code = _normalize_error_code(raw_code, error_type)
+    if code == "bridge_previous_response_not_found":
+        return True
+    message_value = error.get("message")
+    message = message_value.strip() if isinstance(message_value, str) and message_value.strip() else None
+    return _is_previous_response_not_found_error(code=code, param=param_state, message=message)
 
 
 def _http_bridge_is_previous_response_owner_unavailable(exc: ProxyResponseError) -> bool:
@@ -2811,6 +4731,22 @@ def _http_bridge_is_previous_response_owner_unavailable(exc: ProxyResponseError)
     if not isinstance(error, dict):
         return False
     return error.get("code") == "previous_response_owner_unavailable"
+
+
+def _http_bridge_is_continuity_owner_policy_conflict(exc: ProxyResponseError) -> bool:
+    """Whether selection refused the turn because policy excludes its owner.
+
+    A ``burn_first`` owner that exhausts its window leaves the eligible pool,
+    so selection reports this instead of ``continuity_owner_unavailable`` even
+    though the owner is just as unable to serve the thread.
+    """
+    payload = exc.payload
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return False
+    return error.get("code") == "continuity_owner_policy_conflict"
 
 
 def _http_bridge_should_attempt_soft_affinity_reroute(
@@ -2875,23 +4811,45 @@ def _http_bridge_should_rollover_after_context_overflow(
     return True
 
 
+def _http_bridge_error_code(exc: ProxyResponseError) -> object:
+    payload = exc.payload
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    return error.get("code")
+
+
 def _http_bridge_should_attempt_local_bootstrap_rebind(
     exc: ProxyResponseError,
     *,
     key: _HTTPBridgeSessionKey,
     headers: Mapping[str, str],
+    payload: ResponsesRequest,
     previous_response_id: str | None,
+    durable_lookup: DurableBridgeLookup | None,
+    owner_pre_dispatch: bool = False,
 ) -> bool:
-    if key.affinity_kind not in {"session_header", "thread_header"}:
+    if key.affinity_kind not in {"session_header", "thread_header", "turn_state_header"}:
         return False
     if previous_response_id is not None:
         return False
-    if _sticky_key_from_turn_state_header(headers) is not None:
+    turn_state_key = _sticky_key_from_turn_state_header(headers)
+    if owner_pre_dispatch and _http_bridge_error_code(exc) == "bridge_drain_active":
+        if not _http_bridge_allow_durable_takeover(durable_lookup):
+            return False
+        # A turn-state continuation may depend on history not present in this
+        # payload. Size and item count do not prove a complete resend, and a
+        # durable response ID alone is not necessarily attached to the retry.
+        # Preserve the owner's rejection rather than starting an unanchored turn.
+        return turn_state_key is None and key.affinity_kind != "turn_state_header"
+    if turn_state_key is not None:
         return False
-    payload = exc.payload
-    if not isinstance(payload, dict):
+    error_payload = exc.payload
+    if not isinstance(error_payload, dict):
         return False
-    error = payload.get("error")
+    error = error_payload.get("error")
     if not isinstance(error, dict):
         return False
     code = error.get("code")
@@ -2955,8 +4913,8 @@ def _http_bridge_runtime_config(
 ) -> _HTTPBridgeRuntimeConfig:
     return _HTTPBridgeRuntimeConfig(
         enabled=app_settings.http_responses_session_bridge_enabled,
-        idle_ttl_seconds=app_settings.http_responses_session_bridge_idle_ttl_seconds,
-        codex_idle_ttl_seconds=app_settings.http_responses_session_bridge_codex_idle_ttl_seconds,
+        idle_ttl_seconds=HTTP_BRIDGE_IDLE_TTL_SECONDS,
+        codex_idle_ttl_seconds=HTTP_BRIDGE_CODEX_IDLE_TTL_SECONDS,
         max_sessions=app_settings.http_responses_session_bridge_max_sessions,
         queue_limit=app_settings.http_responses_session_bridge_queue_limit,
         prompt_cache_idle_ttl_seconds=float(
@@ -2976,19 +4934,76 @@ def _http_bridge_request_budget_seconds(settings: object) -> float:
     )
 
 
+def _http_bridge_eventless_budget_seconds(settings: object, *, fallback_seconds: float) -> float:
+    """Named pre-response-start silence budget for the downstream bridge stream.
+
+    Before ``response.created`` the downstream event queue is silent by design,
+    so ``stream_idle_timeout_seconds`` (a *post-start* inter-event budget) does
+    not describe this phase at all. The honest bound is the owner-side stuck
+    gate: once ``HTTP_BRIDGE_STUCK_GATE_RETIRE_AFTER_SECONDS`` retires the
+    pending handoff there is nothing left for the client to wait for. Clamp to
+    the stream-idle and bridge-request budgets so the pre-response watchdog can
+    never outlive the request it guards.
+
+    ``fallback_seconds`` is used when a caller's settings object does not carry
+    ``stream_idle_timeout_seconds`` at all.
+    """
+
+    stuck_gate_seconds = float(HTTP_BRIDGE_STUCK_GATE_RETIRE_AFTER_SECONDS)
+    stream_idle_timeout_seconds = float(getattr(settings, "stream_idle_timeout_seconds", fallback_seconds))
+    return max(
+        0.001,
+        min(
+            stuck_gate_seconds,
+            stream_idle_timeout_seconds,
+            _http_bridge_request_budget_seconds(settings),
+        ),
+    )
+
+
+def _http_bridge_eventless_max_keepalive_count(
+    settings: object,
+    *,
+    keepalive_interval_seconds: float,
+    floor_count: int,
+) -> int:
+    """Keepalive ticks the downstream stream waits before ``response.created``.
+
+    Derived from :func:`_http_bridge_eventless_budget_seconds` instead of the
+    implicit ``_STREAM_KEEPALIVE_MAX_COUNT * sse_keepalive_interval_seconds``
+    product, which silently encoded a ~60s pre-response deadline that had no
+    relationship to any configured timeout.
+    """
+
+    interval_seconds = max(0.001, keepalive_interval_seconds)
+    minimum_count = max(1, floor_count)
+    budget_seconds = _http_bridge_eventless_budget_seconds(
+        settings,
+        fallback_seconds=interval_seconds * minimum_count,
+    )
+    derived_count = max(1, math.ceil(budget_seconds / interval_seconds))
+    if minimum_count * interval_seconds <= budget_seconds:
+        return max(minimum_count, derived_count)
+    return derived_count
+
+
 def _http_bridge_admission_timeout_seconds(
     request_state: _WebSocketRequestState,
     admission_timeout_seconds: float,
     settings: object,
+    *,
+    now: float,
 ) -> float:
     # Bridged requests may retry response-create gate acquisition within one
     # bridge request budget, so every wait must be clamped to the remaining
     # time. Re-prepared retry states reset started_at but deliberately retain
     # the original deadline; using started_at alone would extend the budget.
+    # ``now`` comes from the owner's clock so the deadline (also owner-clock
+    # based) and the sample share one time domain.
     deadline = request_state.bridge_request_deadline
     if deadline is None:
         deadline = request_state.started_at + _http_bridge_request_budget_seconds(settings)
-    remaining_budget_seconds = deadline - time.monotonic()
+    remaining_budget_seconds = deadline - now
     return max(0.0, min(admission_timeout_seconds, remaining_budget_seconds))
 
 
@@ -3004,6 +5019,32 @@ def _http_bridge_owner_check_required(
 
 def _http_bridge_key_strength(key: _HTTPBridgeSessionKey) -> str:
     return key.strength or "soft"
+
+
+# Frames the bridge injects into its own downstream streams. They prove the
+# proxy is alive, never that the upstream is.
+_HTTP_BRIDGE_LOCALLY_INJECTED_EVENT_TYPES = frozenset({"codex.keepalive"})
+
+
+def _http_bridge_event_proves_upstream_liveness(event_type: str | None) -> bool:
+    """Return whether an event type is upstream traffic rather than our own."""
+
+    if not event_type:
+        return False
+    return event_type not in _HTTP_BRIDGE_LOCALLY_INJECTED_EVENT_TYPES
+
+
+def _record_http_bridge_unmatched_upstream_liveness(
+    session: "_HTTPBridgeSession",
+    *,
+    event_type: str | None,
+) -> int:
+    """Count an upstream frame that proved liveness but matched no request."""
+
+    if not _http_bridge_event_proves_upstream_liveness(event_type):
+        return session.unmatched_upstream_liveness_count
+    session.unmatched_upstream_liveness_count += 1
+    return session.unmatched_upstream_liveness_count
 
 
 def _log_http_bridge_event(
@@ -3022,6 +5063,8 @@ def _log_http_bridge_event(
     response_events_seen: int | None = None,
     transport_classification: str | None = None,
 ) -> None:
+    if event in {"create", "reuse", "reconnect", "close", "evict_idle"} and http_bridge_connections_total is not None:
+        http_bridge_connections_total.labels(event=event).inc()
     level = logging.INFO
     if event in {
         "queue_full",
@@ -3035,6 +5078,7 @@ def _log_http_bridge_event(
         "capacity_exhausted_active_sessions",
         "owner_mismatch",
         "owner_forward_fail",
+        "owner_unavailable_replay_rejected",
         "missing_response_created_timeout",
         "prompt_cache_locality_miss",
         "reallocation_orphan",
@@ -3089,10 +5133,15 @@ for _helper_name in (
     "_http_bridge_request_counts_against_queue",
     "_http_bridge_session_has_visible_requests",
     "_http_bridge_session_retiring_with_visible_requests",
+    "_http_bridge_retiring_on_detach",
     "_http_bridge_payload_looks_like_full_resend",
     "_preferred_http_bridge_reconnect_turn_state",
+    "_http_bridge_reconnect_turn_state",
     "_http_bridge_turn_state_alias_key",
     "_http_bridge_previous_response_alias_key",
+    "_http_bridge_session_knows_synthesized_turn_state",
+    "_http_bridge_local_turn_state_alias_is_synthesized_locked",
+    "_http_bridge_canonical_inflight_key_locked",
     "_http_bridge_session_allows_api_key",
     "_http_bridge_session_account_active",
     "_http_bridge_session_reusable_for_request",
@@ -3131,6 +5180,7 @@ for _helper_name in (
     "_http_bridge_continuity_lost_error_envelope",
     "_http_bridge_owner_lookup_unavailable_error_envelope",
     "_http_bridge_should_attempt_local_previous_response_recovery",
+    "_http_bridge_is_explicit_previous_response_rejection",
     "_http_bridge_is_previous_response_owner_unavailable",
     "_http_bridge_should_attempt_soft_affinity_reroute",
     "_http_bridge_is_context_overflow_error",

@@ -11,6 +11,7 @@ import { AccountDetail } from "@/features/accounts/components/account-detail";
 import { AccountList } from "@/features/accounts/components/account-list";
 import { AccountsSkeleton } from "@/features/accounts/components/accounts-skeleton";
 import { ImportDialog } from "@/features/accounts/components/import-dialog";
+import { RedeemAllResetCreditsDialog } from "@/features/accounts/components/redeem-all-reset-credits-dialog";
 import { ResetCreditConfirmDialog } from "@/features/accounts/components/reset-credit-confirm-dialog";
 import { AuthExportDialog } from "@/features/accounts/components/auth-export-dialog";
 import {
@@ -18,15 +19,17 @@ import {
   useAccountUsageResetCredits,
 } from "@/features/accounts/hooks/use-accounts";
 import {
+  ACCOUNT_SORT_OPTIONS,
   DEFAULT_ACCOUNT_SORT_MODE,
   sortAccountsForDisplay,
   type AccountSortMode,
 } from "@/features/accounts/sorting";
+import { getRedeemAllTargets, type RedeemAllTarget } from "@/features/accounts/redeem-all";
 import { useOauth } from "@/features/accounts/hooks/use-oauth";
 import { useSettings, useUpstreamProxyAdmin } from "@/features/settings/hooks/use-settings";
 import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
 import type { AccountAuthExportResponse } from "@/features/accounts/schemas";
-import { useAuthStore } from "@/features/auth/hooks/use-auth";
+import { usePermission } from "@/features/auth/hooks/use-auth";
 import { getErrorMessageOrNull } from "@/utils/errors";
 
 const OauthDialog = lazy(() =>
@@ -35,10 +38,29 @@ const OauthDialog = lazy(() =>
   })),
 );
 
+const ACCOUNT_SORT_STORAGE_KEY = "codex-lb-account-sort";
+
+function readAccountSortMode(): AccountSortMode {
+  try {
+    const savedMode = localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY);
+    return ACCOUNT_SORT_OPTIONS.find((option) => option.value === savedMode)?.value ?? DEFAULT_ACCOUNT_SORT_MODE;
+  } catch {
+    return DEFAULT_ACCOUNT_SORT_MODE;
+  }
+}
+
 export function AccountsPage() {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [accountSortMode, setAccountSortMode] = useState<AccountSortMode>(DEFAULT_ACCOUNT_SORT_MODE);
+  const [accountSortMode, setAccountSortMode] = useState<AccountSortMode>(readAccountSortMode);
+  const changeAccountSortMode = (mode: AccountSortMode) => {
+    setAccountSortMode(mode);
+    try {
+      localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, mode);
+    } catch {
+      // Sorting still works when browser storage is unavailable.
+    }
+  };
   const [oauthAccountId, setOauthAccountId] = useState<string | null>(null);
   const {
     accountsQuery,
@@ -53,17 +75,24 @@ export function AccountsPage() {
     deleteMutation,
     routingPolicyMutation,
     exportAuthMutation,
+    redeemAllResetCreditsMutation,
   } = useAccounts();
   const { settingsQuery } = useSettings();
-  const { upstreamProxyQuery, accountBindingMutation, testEndpointMutation } = useUpstreamProxyAdmin();
+  const canWrite = usePermission("accounts:write");
+  // Upstream-proxy administration is an `ops:write` read on the backend; cached
+  // data from an earlier admin session must not be rendered either.
+  const canReadUpstreamProxy = usePermission("ops:write");
+  const { upstreamProxyQuery, accountBindingMutation, testEndpointMutation } = useUpstreamProxyAdmin({
+    enabled: canReadUpstreamProxy,
+  });
   const oauth = useOauth();
-  const canWrite = useAuthStore((state) => state.canWrite);
 
   const importDialog = useDialogState();
   const oauthDialog = useDialogState();
   const deleteDialog = useDialogState<string>();
   type ResetCreditDialogTarget = { accountId: string; availableResetCredits: number };
   const resetCreditDialog = useDialogState<ResetCreditDialogTarget>();
+  const redeemAllDialog = useDialogState<RedeemAllTarget[]>();
   const usageResetDialog = useDialogState<string>();
   const exportDialog = useDialogState<AccountAuthExportResponse>();
   const [deleteHistory, setDeleteHistory] = useState(false);
@@ -72,6 +101,7 @@ export function AccountsPage() {
     () => accountsQuery.data ?? [],
     [accountsQuery.data],
   );
+  const redeemAllTargets = useMemo(() => getRedeemAllTargets(accounts), [accounts]);
   const showResetCreditBadges = settingsQuery.data?.showResetCreditBadges ?? true;
   const showResetCreditExpiryBadge = settingsQuery.data?.showResetCreditExpiryBadge ?? true;
   const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
@@ -180,8 +210,10 @@ export function AccountsPage() {
                 selectedAccountId={resolvedSelectedAccountId}
                 onSelect={handleSelectAccount}
                 sortMode={accountSortMode}
-                onSortModeChange={setAccountSortMode}
+                onSortModeChange={changeAccountSortMode}
                 showResetCreditBadges={showResetCreditBadges}
+                redeemAllAccountCount={redeemAllTargets.length}
+                onRedeemAllResetCredits={() => redeemAllDialog.show(redeemAllTargets)}
                 onOpenImport={() => importDialog.show()}
                 onOpenOauth={() => {
                   setOauthAccountId(null);
@@ -238,7 +270,7 @@ export function AccountsPage() {
                 securityWorkAuthorized: enabled,
               })
             }
-            upstreamProxyAdmin={upstreamProxyQuery.data ?? null}
+            upstreamProxyAdmin={canReadUpstreamProxy ? (upstreamProxyQuery.data ?? null) : null}
             onProxyBindingSave={(accountId, payload) =>
               accountBindingMutation.mutateAsync({ accountId, payload })
             }
@@ -295,6 +327,15 @@ export function AccountsPage() {
           accountId={resetCreditDialog.data.accountId}
           summaryAvailableCount={resetCreditDialog.data.availableResetCredits}
           onOpenChange={resetCreditDialog.onOpenChange}
+        />
+      ) : null}
+
+      {redeemAllDialog.data ? (
+        <RedeemAllResetCreditsDialog
+          open={redeemAllDialog.open}
+          targets={redeemAllDialog.data}
+          redeemAllMutation={redeemAllResetCreditsMutation}
+          onOpenChange={redeemAllDialog.onOpenChange}
         />
       ) : null}
 

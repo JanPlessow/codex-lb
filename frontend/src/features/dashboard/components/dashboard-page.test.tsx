@@ -3,10 +3,20 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 
 import { renderWithProviders } from "@/test/utils";
-import { createDashboardOverview, createDashboardProjections } from "@/test/mocks/factories";
+import {
+  ADMIN_PERMISSIONS,
+  OPERATOR_PERMISSIONS,
+  VIEWER_PERMISSIONS,
+  createDashboardOverview,
+  createDashboardProjections,
+} from "@/test/mocks/factories";
 import { useAccountMutations } from "@/features/accounts/hooks/use-accounts";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
-import { useDashboard, useDashboardProjections } from "@/features/dashboard/hooks/use-dashboard";
+import {
+  useDashboard,
+  useDashboardProjections,
+  useDashboardRequestActivity,
+} from "@/features/dashboard/hooks/use-dashboard";
 import { useRequestLogs } from "@/features/dashboard/hooks/use-request-logs";
 import { useConversations } from "@/features/dashboard/hooks/use-conversations";
 import { REQUEST_LOG_TABLE_PREFERENCES_STORAGE_KEY } from "@/features/dashboard/hooks/use-request-log-table-preferences";
@@ -14,6 +24,7 @@ import { buildDashboardView } from "@/features/dashboard/utils";
 import type { AccountListSort } from "@/features/dashboard/components/account-list";
 import type { RecentRequestsTableProps } from "@/features/dashboard/components/recent-requests-table";
 import { useDashboardPreferencesStore } from "@/hooks/use-dashboard-preferences";
+import { getBrowserReportsTimeZone } from "@/features/reports/date";
 
 import { DashboardPage } from "./dashboard-page";
 
@@ -38,6 +49,11 @@ vi.mock("@/features/accounts/hooks/use-accounts", () => ({
 vi.mock("@/features/dashboard/hooks/use-dashboard", () => ({
   useDashboard: vi.fn(),
   useDashboardProjections: vi.fn(),
+  useDashboardRequestActivity: vi.fn(),
+}));
+
+vi.mock("@/features/reports/date", () => ({
+  getBrowserReportsTimeZone: vi.fn(),
 }));
 
 vi.mock("@/features/dashboard/hooks/use-request-logs", async (importOriginal) => {
@@ -149,6 +165,8 @@ vi.mock("@/features/dashboard/components/weekly-credits-pace-card", () => ({
 const useAccountMutationsMock = vi.mocked(useAccountMutations);
 const useDashboardMock = vi.mocked(useDashboard);
 const useDashboardProjectionsMock = vi.mocked(useDashboardProjections);
+const useDashboardRequestActivityMock = vi.mocked(useDashboardRequestActivity);
+const getBrowserReportsTimeZoneMock = vi.mocked(getBrowserReportsTimeZone);
 const useRequestLogsMock = vi.mocked(useRequestLogs);
 const useConversationsMock = vi.mocked(useConversations);
 const buildDashboardViewMock = vi.mocked(buildDashboardView);
@@ -170,7 +188,7 @@ describe("DashboardPage", () => {
   beforeEach(() => {
     useAuthStore.setState({
       role: "admin",
-      permissions: ["read", "write"],
+      permissions: ADMIN_PERMISSIONS,
       canWrite: true,
       initialized: true,
     });
@@ -182,6 +200,9 @@ describe("DashboardPage", () => {
     useAccountMutationsMock.mockReset();
     useDashboardMock.mockReset();
     useDashboardProjectionsMock.mockReset();
+    useDashboardRequestActivityMock.mockReset();
+    getBrowserReportsTimeZoneMock.mockReset();
+    getBrowserReportsTimeZoneMock.mockReturnValue("UTC");
     useRequestLogsMock.mockReset();
     useConversationsMock.mockReset();
     buildDashboardViewMock.mockReset();
@@ -190,8 +211,15 @@ describe("DashboardPage", () => {
       accountBurnrateEnabled: true,
       accountViewMode: "cards",
       accountListSort: null,
+      dashboardDisplayMode: "weeklyPace",
       initialized: true,
     });
+    useDashboardRequestActivityMock.mockReturnValue({
+      data: undefined,
+      error: null,
+      isFetching: false,
+      isPending: false,
+    } as unknown as ReturnType<typeof useDashboardRequestActivity>);
   });
 
   function mockReadyDashboard(
@@ -286,6 +314,22 @@ describe("DashboardPage", () => {
 
     return overview;
   }
+
+  it.each(["request-logs", "conversations"])("resumes only the selected %s list after leaving full-screen Accounts", async (view) => {
+    window.history.pushState({}, "", `/dashboard?accountsFullscreen=1&view=${view}`);
+    mockReadyDashboard();
+
+    renderWithProviders(<DashboardPage />);
+
+    expect(screen.getByRole("heading", { name: "Accounts" })).toBeInTheDocument();
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+    expect(useConversationsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+
+    await userEvent.click(screen.getByRole("button", { name: "View accounts full screen" }));
+
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: view === "request-logs" }));
+    expect(useConversationsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: view === "conversations" }));
+  });
 
   it("keeps the page-wide skeleton while overview data is unavailable", () => {
     mockReadyDashboard();
@@ -465,11 +509,30 @@ describe("DashboardPage", () => {
     });
   });
 
+  it.each([
+    ["an operator", OPERATOR_PERMISSIONS, true],
+    ["a viewer", VIEWER_PERMISSIONS, false],
+  ])("hides Conversations from %s (no conversations:read) even though the wire role is admin", async (_label, permissions, canWrite) => {
+    const user = userEvent.setup();
+    useAuthStore.setState({ role: "admin", permissions, canWrite });
+    window.history.pushState({}, "", "/dashboard?view=conversations");
+    mockReadyDashboard();
+
+    renderWithProviders(<DashboardPage />);
+
+    expect(screen.getByRole("heading", { name: "Request Logs" })).toBeInTheDocument();
+    expect(screen.queryByTestId("conversations-view")).not.toBeInTheDocument();
+    expect(useConversationsMock.mock.calls.every(([options]) => options !== undefined && options.enabled === false)).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Request Logs" }));
+    expect(screen.queryByRole("menuitemradio", { name: "Conversations" })).not.toBeInTheDocument();
+    await waitFor(() => expect(window.location.search).not.toContain("view=conversations"));
+  });
+
   it("fails closed during auth hydration and preserves an admin bookmark until the guest is known", async () => {
     useAuthStore.setState({
       initialized: false,
       role: "admin",
-      permissions: ["read", "write"],
+      permissions: ADMIN_PERMISSIONS,
       canWrite: true,
     });
     window.history.pushState({}, "", "/dashboard?view=conversations");
@@ -497,6 +560,41 @@ describe("DashboardPage", () => {
       expect(window.location.search).not.toContain("view=conversations");
     });
     expect(useConversationsMock.mock.calls.every(([options]) => options !== undefined && options.enabled === false)).toBe(true);
+  });
+
+  it("fails closed during auth hydration from the least-privilege boot state", async () => {
+    // The store now boots as guest with no permissions; the gate normally
+    // holds rendering until initialized, but the page must still fail closed
+    // if it is mounted before the session resolves.
+    useAuthStore.setState({
+      initialized: false,
+      role: "guest",
+      permissions: [],
+      canWrite: false,
+    });
+    window.history.pushState({}, "", "/dashboard?view=conversations");
+    mockReadyDashboard();
+
+    renderWithProviders(<DashboardPage />);
+
+    expect(screen.getByRole("heading", { name: "Request Logs" })).toBeInTheDocument();
+    expect(screen.queryByTestId("conversations-view")).not.toBeInTheDocument();
+    expect(window.location.search).toContain("view=conversations");
+    expect(useConversationsMock.mock.calls.every(([options]) => options !== undefined && options.enabled === false)).toBe(true);
+
+    act(() => {
+      useAuthStore.setState({
+        initialized: true,
+        role: "admin",
+        permissions: ADMIN_PERMISSIONS,
+        canWrite: true,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("conversations-view")).toBeInTheDocument();
+    });
+    expect(window.location.search).toContain("view=conversations");
   });
 
   it("customizes and restores the request-log table without a global width control", async () => {
@@ -565,6 +663,71 @@ describe("DashboardPage", () => {
     expect(screen.queryByTestId("account-list")).not.toBeInTheDocument();
     expect(accountCardsSpy).toHaveBeenCalledWith(overview.accounts);
     expect(screen.getByRole("radio", { name: "View accounts as cards" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("replaces only the weekly pace slot with request activity", () => {
+    mockReadyDashboard();
+    useDashboardPreferencesStore.setState({ dashboardDisplayMode: "requestHeatmap" });
+    useDashboardRequestActivityMock.mockReturnValue({
+      data: { days: [] },
+      error: null,
+      isFetching: false,
+      isPending: false,
+    } as unknown as ReturnType<typeof useDashboardRequestActivity>);
+
+    renderWithProviders(<DashboardPage />);
+
+    expect(screen.getByTestId("usage-donuts")).toBeInTheDocument();
+    expect(screen.getByTestId("request-activity-heatmap")).toBeInTheDocument();
+    expect(screen.queryByTestId("weekly-credits-pace-card")).not.toBeInTheDocument();
+    expect(useDashboardRequestActivityMock).toHaveBeenCalledWith(true, "UTC");
+  });
+
+  it("advances the heatmap calendar across UTC midnight when request counts are unchanged", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-10T23:59:30Z"));
+      mockReadyDashboard();
+      useDashboardPreferencesStore.setState({ dashboardDisplayMode: "requestHeatmap" });
+      const unchangedData = { days: [{ date: "2026-12-10", requests: 1 }] };
+      let dataUpdatedAt = Date.now();
+      useDashboardRequestActivityMock.mockImplementation(() => ({
+        data: unchangedData,
+        dataUpdatedAt,
+        error: null,
+        isFetching: false,
+        isPending: false,
+      }) as unknown as ReturnType<typeof useDashboardRequestActivity>);
+
+      const { rerender } = renderWithProviders(<DashboardPage />);
+
+      const cellsBefore = screen.getAllByTestId("request-activity-cell");
+      expect(cellsBefore.at(-1)).toHaveAttribute("data-date", "2026-12-10");
+
+      // Advance past UTC midnight without changing the response reference.
+      act(() => {
+        vi.advanceTimersByTime(31_000);
+      });
+
+      const cellsAfterMidnight = screen.getAllByTestId("request-activity-cell");
+      expect(cellsAfterMidnight.at(-1)).toHaveAttribute("data-date", "2026-12-11");
+      expect(
+        cellsAfterMidnight.find((cell) => cell.getAttribute("data-date") === "2026-12-10"),
+      ).toHaveAttribute("data-count", "1");
+      expect(
+        cellsAfterMidnight.find((cell) => cell.getAttribute("data-date") === "2026-12-11"),
+      ).toHaveAttribute("data-count", "0");
+
+      // Same-day poll updates dataUpdatedAt with the same data reference and keeps the Dec 11 end date.
+      dataUpdatedAt = Date.now();
+      rerender(<DashboardPage />);
+      expect(screen.getAllByTestId("request-activity-cell").at(-1)).toHaveAttribute(
+        "data-date",
+        "2026-12-11",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("switches the Accounts section to list view", async () => {

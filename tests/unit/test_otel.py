@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import errno
+import importlib
 import json
 import logging
 import sys
@@ -23,6 +24,7 @@ from yarl import URL
 import app.core.tracing.otel as otel
 import app.modules.proxy.service as proxy_module
 from app.core.audit import service as audit_service_module
+from app.core.auth.dashboard_access import DashboardAuthMode, DashboardPrincipal, Permission, admin_principal
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clients.proxy_websocket import UpstreamWebSocket
 from app.core.config.settings import Settings
@@ -125,6 +127,10 @@ def _install_fake_otel(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     opentelemetry_module = ModuleType("opentelemetry")
     opentelemetry_module.__path__ = []
     setattr(opentelemetry_module, "trace", trace_module)
+    # FastAPI >= 0.162 imports these itself when the test client starts the
+    # lifespan, so the fake package has to keep the real ones reachable.
+    setattr(opentelemetry_module, "_logs", importlib.import_module("opentelemetry._logs"))
+    setattr(opentelemetry_module, "metrics", importlib.import_module("opentelemetry.metrics"))
 
     sdk_module = ModuleType("opentelemetry.sdk")
     sdk_module.__path__ = []
@@ -577,7 +583,7 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     import app.main as main
     from app.core import shutdown as shutdown_state
     from app.core.auth.dependencies import (
-        require_dashboard_write_access,
+        require_dashboard_permission,
         validate_dashboard_session,
         validate_usage_api_key,
     )
@@ -592,6 +598,7 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     )
     settings_cache = SimpleNamespace(
         invalidate=AsyncMock(),
+        refresh=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
         get=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
     )
     rate_limit_cache = SimpleNamespace(invalidate=AsyncMock())
@@ -612,6 +619,7 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     allow_fleet_refresh = asyncio.Event()
     fleet_refresh_finished = asyncio.Event()
     audit_write_actions: list[str] = []
+    clean_marker_attempted = False
 
     async def _mark_stale(*args, **kwargs) -> None:
         _ = (args, kwargs)
@@ -632,14 +640,8 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     def _init_background_db() -> None:
         call_order.append("init_background_db")
 
-    async def _blocked_audit_write(
-        action: str,
-        actor_ip: str | None,
-        details: audit_service_module.AuditDetails | None,
-        request_id: str | None,
-    ) -> None:
-        _ = (action, actor_ip, details, request_id)
-        audit_write_actions.append(action)
+    async def _blocked_audit_write(event: audit_service_module.AuditEvent) -> None:
+        audit_write_actions.append(event.action)
         audit_write_started.set()
         await allow_audit_write.wait()
 
@@ -659,10 +661,15 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
         assert not shutdown_state.is_control_plane_task_admission_open()
         call_order.append("close_http_client")
 
-    async def _close_db() -> None:
+    async def _close_db() -> bool:
         assert fleet_refresh_finished.is_set()
         assert not shutdown_state.is_control_plane_task_admission_open()
         call_order.append("close_db")
+        return True
+
+    def _mark_sqlite_shutdown_clean() -> None:
+        nonlocal clean_marker_attempted
+        clean_marker_attempted = True
 
     class _BlockedAccountsService:
         async def import_account(self, raw: bytes) -> AccountImportResponse:
@@ -690,8 +697,8 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
         last_used_at=None,
     )
 
-    async def _allow_dashboard_access() -> None:
-        return None
+    async def _allow_dashboard_access() -> DashboardPrincipal:
+        return admin_principal(auth_mode=DashboardAuthMode.STANDARD, auth_method="local_bootstrap")
 
     async def _accounts_context_override() -> SimpleNamespace:
         return SimpleNamespace(service=_BlockedAccountsService())
@@ -706,9 +713,9 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
 
     original_control_plane_drain = main._drain_detached_control_plane_tasks
 
-    async def _track_control_plane_drain(timeout_seconds: float) -> None:
+    async def _track_control_plane_drain(timeout_seconds: float) -> bool:
         final_control_plane_drain_started.set()
-        await original_control_plane_drain(timeout_seconds)
+        return await original_control_plane_drain(timeout_seconds)
 
     init_db = AsyncMock()
     init_db.side_effect = _init_db
@@ -729,6 +736,7 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     monkeypatch.setattr(main, "verify_encryption_key_fingerprint", AsyncMock(return_value=None))
     monkeypatch.setattr(main, "close_http_client", close_http_client)
     monkeypatch.setattr(main, "close_db", close_db)
+    monkeypatch.setattr(main, "mark_sqlite_shutdown_clean", _mark_sqlite_shutdown_clean)
     monkeypatch.setattr(audit_service_module, "_write_audit_log", _blocked_audit_write)
     monkeypatch.setattr(main.fleet_api, "_refresh_fleet_usage_with_owned_session", _blocked_fleet_refresh)
     monkeypatch.setattr(main, "build_usage_refresh_scheduler", lambda: usage_scheduler)
@@ -739,7 +747,9 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     monkeypatch.setattr(shutdown_state, "wait_for_in_flight_drain", _force_in_flight_timeout)
     monkeypatch.setattr(main, "_drain_detached_control_plane_tasks", _track_control_plane_drain)
     monkeypatch.setitem(main.app.dependency_overrides, validate_dashboard_session, _allow_dashboard_access)
-    monkeypatch.setitem(main.app.dependency_overrides, require_dashboard_write_access, _allow_dashboard_access)
+    monkeypatch.setitem(
+        main.app.dependency_overrides, require_dashboard_permission(Permission.ACCOUNTS_WRITE), _allow_dashboard_access
+    )
     monkeypatch.setitem(main.app.dependency_overrides, get_accounts_context, _accounts_context_override)
     monkeypatch.setitem(main.app.dependency_overrides, validate_usage_api_key, _fleet_api_key_override)
     caplog.set_level(logging.WARNING, logger=audit_service_module.__name__)
@@ -834,23 +844,37 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
     assert api_key_limit_reset_scheduler.stopped is True
     assert model_scheduler.stopped is True
     assert sticky_scheduler.stopped is True
+    assert clean_marker_attempted is False
 
 
 @pytest.mark.asyncio
-async def test_lifespan_marks_bridge_membership_stale_on_shutdown(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("dispose_failure", [False, True], ids=["clean-dispose", "failed-dispose"])
+@pytest.mark.parametrize(
+    "periodic_shutdown_state",
+    ["drained", "heartbeat-active", "maintenance-active"],
+)
+@pytest.mark.parametrize("http_close_stalls", [False, True], ids=["prompt-http-close", "stalled-http-close"])
+async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+    dispose_failure: bool,
+    periodic_shutdown_state: str,
+    http_close_stalls: bool,
+):
     import app.core.startup as startup_module
     import app.main as main
     from app.core.cache.invalidation import get_cache_invalidation_poller
+    from app.modules.proxy.ring_lifecycle import BridgePeriodicShutdownResult, BridgeRingPeriodicLifecycle
 
     settings = Settings(
         otel_enabled=False,
         otel_exporter_endpoint="",
         metrics_enabled=False,
-        shutdown_drain_timeout_seconds=0,
+        shutdown_drain_timeout_seconds=1,
         http_responses_session_bridge_instance_id="pod-a",
     )
     settings_cache = SimpleNamespace(
         invalidate=AsyncMock(),
+        refresh=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
         get=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
     )
     rate_limit_cache = SimpleNamespace(invalidate=AsyncMock())
@@ -858,9 +882,45 @@ async def test_lifespan_marks_bridge_membership_stale_on_shutdown(monkeypatch: p
     api_key_limit_reset_scheduler = _DummyScheduler()
     model_scheduler = _DummyScheduler()
     sticky_scheduler = _DummyScheduler()
-    close_http_client = AsyncMock()
-    close_db = AsyncMock()
+    close_gate = asyncio.Event()
+    close_cancelled = False
+
+    async def waiting_close() -> None:
+        nonlocal close_cancelled
+        try:
+            await close_gate.wait()
+        except asyncio.CancelledError:
+            close_cancelled = True
+            raise
+
+    close_http_client = AsyncMock(side_effect=waiting_close if http_close_stalls else None)
+    actual_wait = asyncio.wait
+
+    async def short_http_close_wait(tasks, *, timeout):
+        if any(task.get_name() == "shutdown-http-client-close" for task in tasks):
+            assert timeout == 10
+            timeout = 0.01
+        return await actual_wait(tasks, timeout=timeout)
+
+    if http_close_stalls:
+        monkeypatch.setattr(asyncio, "wait", short_http_close_wait)
+    shutdown_events: list[str] = []
+
+    async def _close_db() -> bool:
+        if http_close_stalls:
+            assert main.shutdown_state.pending_http_client_closes()
+        shutdown_events.append("close_db")
+        if dispose_failure:
+            raise RuntimeError("dispose failed")
+        return True
+
+    def _mark_sqlite_shutdown_clean() -> None:
+        shutdown_events.append("mark_clean")
+
+    close_db = AsyncMock(side_effect=_close_db)
     register = AsyncMock()
+    heartbeat_session_factory = Mock(name="heartbeat_session_factory")
+    ring_session_factories: list[object] = []
 
     async def _register(instance_id: str, *, endpoint_base_url: str | None = None) -> None:
         assert startup_module._startup_complete is True
@@ -873,12 +933,20 @@ async def test_lifespan_marks_bridge_membership_stale_on_shutdown(monkeypatch: p
         heartbeat=AsyncMock(),
         list_active=AsyncMock(return_value=[]),
     )
+    routing_availability_cache = SimpleNamespace(refresh_from_db=AsyncMock())
     cache_poller = SimpleNamespace(
         on_invalidation=Mock(),
         prime=AsyncMock(),
         start=AsyncMock(),
         stop=AsyncMock(),
     )
+
+    class _AccountsRepository:
+        def __init__(self, _session: object) -> None:
+            pass
+
+        async def seed_hard_sticky_outage_grace_on_startup(self) -> int:
+            return 0
 
     monkeypatch.setattr(main, "get_settings", lambda: settings)
     monkeypatch.setattr(main, "get_settings_cache", lambda: settings_cache)
@@ -892,36 +960,94 @@ async def test_lifespan_marks_bridge_membership_stale_on_shutdown(monkeypatch: p
     monkeypatch.setattr(main, "verify_encryption_key_fingerprint", AsyncMock(return_value=None))
     monkeypatch.setattr(main, "close_http_client", close_http_client)
     monkeypatch.setattr(main, "close_db", close_db)
+    monkeypatch.setattr(main, "mark_sqlite_shutdown_clean", _mark_sqlite_shutdown_clean)
+    monkeypatch.setattr(main, "AccountsRepository", _AccountsRepository)
     monkeypatch.setattr(main, "build_usage_refresh_scheduler", lambda: usage_scheduler)
     monkeypatch.setattr(main, "build_api_key_limit_reset_scheduler", lambda: api_key_limit_reset_scheduler)
     monkeypatch.setattr(main, "build_model_refresh_scheduler", lambda: model_scheduler)
     monkeypatch.setattr(main, "build_sticky_session_cleanup_scheduler", lambda: sticky_scheduler)
-    monkeypatch.setattr(main, "RingMembershipService", lambda session_factory: ring_service)
+    monkeypatch.setattr(main, "get_background_session_factory", lambda: heartbeat_session_factory)
+
+    def _ring_membership_service(session_factory: object) -> SimpleNamespace:
+        ring_session_factories.append(session_factory)
+        return ring_service
+
+    monkeypatch.setattr(main, "RingMembershipService", _ring_membership_service)
     wait_for_reachable = AsyncMock()
     monkeypatch.setattr(main, "_wait_for_bridge_advertise_endpoint", wait_for_reachable)
     validate_advertise = AsyncMock()
     monkeypatch.setattr(main, "_validate_bridge_advertise_endpoint_for_multi_replica", validate_advertise)
-    monkeypatch.setattr(main, "mark_process_dead", Mock())
+    mark_dead = Mock()
+    monkeypatch.setattr(main, "mark_process_dead", mark_dead)
     monkeypatch.setattr(
         "app.core.cache.invalidation.CacheInvalidationPoller",
         lambda session_factory: cache_poller,
     )
+    monkeypatch.setattr(
+        "app.modules.proxy.account_cache.get_routing_availability_cache",
+        lambda: routing_availability_cache,
+    )
+    if periodic_shutdown_state != "drained":
+        real_stop = main.stop_bridge_periodic_work
 
-    async with main.lifespan(main.app):
-        await asyncio.sleep(0)
-        assert startup_module._startup_complete is True
+        async def _incomplete_periodic_stop(
+            registration_task: asyncio.Task[None] | None,
+            lifecycle: BridgeRingPeriodicLifecycle | None,
+            *,
+            timeout_seconds: float,
+        ) -> BridgePeriodicShutdownResult:
+            # Drain the actual test owners before injecting a partial result;
+            # keep the production stale-mark and CLEAN gates under test.
+            result = await real_stop(registration_task, lifecycle, timeout_seconds=timeout_seconds)
+            assert result.all_stopped
+            return BridgePeriodicShutdownResult(
+                registration_stopped=True,
+                heartbeat_stopped=periodic_shutdown_state == "maintenance-active",
+                all_stopped=False,
+            )
+
+        monkeypatch.setattr(main, "stop_bridge_periodic_work", _incomplete_periodic_stop)
+
+    try:
+        async with asyncio.timeout(2):
+            if dispose_failure:
+                with pytest.raises(RuntimeError, match="dispose failed"):
+                    async with main.lifespan(main.app):
+                        await asyncio.sleep(0)
+                        assert startup_module._startup_complete is True
+            else:
+                async with main.lifespan(main.app):
+                    await asyncio.sleep(0)
+                    assert startup_module._startup_complete is True
+        mark_dead.assert_called_once()
+        close_db.assert_awaited_once()
+        close_http_client.assert_awaited_once()
+        assert close_cancelled is False
+    finally:
+        close_gate.set()
+        retained = main.shutdown_state.pending_http_client_closes()
+        if retained:
+            await asyncio.gather(*retained, return_exceptions=True)
 
     register.assert_awaited_once_with("pod-a", endpoint_base_url=None)
+    assert ring_session_factories == [heartbeat_session_factory, main.SessionLocal]
     wait_for_reachable.assert_not_awaited()
     validate_advertise.assert_not_awaited()
     ring_service.heartbeat.assert_not_awaited()
-    ring_service.mark_stale.assert_awaited_once_with(
-        "pod-a",
-        stale_threshold_seconds=main.RING_STALE_THRESHOLD_SECONDS,
-        grace_seconds=main.RING_STALE_GRACE_SECONDS,
-    )
+    if periodic_shutdown_state == "heartbeat-active":
+        ring_service.mark_stale.assert_not_awaited()
+    else:
+        ring_service.mark_stale.assert_awaited_once_with(
+            "pod-a",
+            stale_threshold_seconds=main.RING_STALE_THRESHOLD_SECONDS,
+            grace_seconds=main.RING_STALE_GRACE_SECONDS,
+        )
     ring_service.unregister.assert_not_called()
     cache_poller.stop.assert_awaited_once()
+    expected_events = ["close_db"]
+    if not dispose_failure and periodic_shutdown_state == "drained":
+        expected_events.append("mark_clean")
+    assert shutdown_events == expected_events
     # Shutdown must clear the process-global poller so bump_cache_invalidation
     # is a no-op (not a call through this test's fake) after lifespan exit.
     assert get_cache_invalidation_poller() is None
@@ -944,11 +1070,12 @@ async def test_lifespan_shutdown_fails_bridge_capacity_waiter_and_cancels_usage_
         otel_enabled=False,
         otel_exporter_endpoint="",
         metrics_enabled=False,
-        shutdown_drain_timeout_seconds=0,
+        shutdown_drain_timeout_seconds=1,
         http_responses_session_bridge_instance_id="pod-a",
     )
     settings_cache = SimpleNamespace(
         invalidate=AsyncMock(),
+        refresh=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
         get=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
     )
     rate_limit_cache = SimpleNamespace(invalidate=AsyncMock())
@@ -1111,12 +1238,13 @@ async def test_lifespan_marks_bridge_membership_stale_for_hostname_shared_ids(
         otel_enabled=False,
         otel_exporter_endpoint="",
         metrics_enabled=False,
-        shutdown_drain_timeout_seconds=0,
+        shutdown_drain_timeout_seconds=1,
         http_responses_session_bridge_instance_id="pod-a",
         http_responses_session_bridge_advertise_base_url="http://pod-a.bridge.default.svc.cluster.local:2455",
     )
     settings_cache = SimpleNamespace(
         invalidate=AsyncMock(),
+        refresh=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
         get=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
     )
     rate_limit_cache = SimpleNamespace(invalidate=AsyncMock())
@@ -1146,6 +1274,18 @@ async def test_lifespan_marks_bridge_membership_stale_for_hostname_shared_ids(
         stop=AsyncMock(),
     )
 
+    # This test owns the bridge-membership lifecycle only. Keep startup's
+    # unrelated database-backed seed and routing snapshot out of the mocked
+    # database lifecycle so they cannot race another test's SQLite writer.
+    routing_availability_cache = SimpleNamespace(refresh_from_db=AsyncMock())
+
+    class _AccountsRepository:
+        def __init__(self, _session: object) -> None:
+            pass
+
+        async def seed_hard_sticky_outage_grace_on_startup(self) -> int:
+            return 0
+
     monkeypatch.setattr(main, "get_settings", lambda: settings)
     monkeypatch.setattr(main, "get_settings_cache", lambda: settings_cache)
     monkeypatch.setattr(main, "ensure_auto_bootstrap_token", AsyncMock(return_value=None))
@@ -1162,6 +1302,7 @@ async def test_lifespan_marks_bridge_membership_stale_for_hostname_shared_ids(
     monkeypatch.setattr(main, "build_api_key_limit_reset_scheduler", lambda: api_key_limit_reset_scheduler)
     monkeypatch.setattr(main, "build_model_refresh_scheduler", lambda: model_scheduler)
     monkeypatch.setattr(main, "build_sticky_session_cleanup_scheduler", lambda: sticky_scheduler)
+    monkeypatch.setattr(main, "AccountsRepository", _AccountsRepository)
     monkeypatch.setattr(main, "RingMembershipService", lambda session_factory: ring_service)
     monkeypatch.setattr(main, "_wait_for_bridge_advertise_endpoint", AsyncMock())
     monkeypatch.setattr(main, "_validate_bridge_advertise_endpoint_for_multi_replica", AsyncMock())
@@ -1169,6 +1310,10 @@ async def test_lifespan_marks_bridge_membership_stale_for_hostname_shared_ids(
     monkeypatch.setattr(
         "app.core.cache.invalidation.CacheInvalidationPoller",
         lambda session_factory: cache_poller,
+    )
+    monkeypatch.setattr(
+        "app.modules.proxy.account_cache.get_routing_availability_cache",
+        lambda: routing_availability_cache,
     )
 
     async with main.lifespan(main.app):
@@ -1193,11 +1338,15 @@ async def test_lifespan_registers_bridge_without_waiting_for_advertise_self_prob
         otel_enabled=False,
         otel_exporter_endpoint="",
         metrics_enabled=False,
-        shutdown_drain_timeout_seconds=0,
+        shutdown_drain_timeout_seconds=1,
         http_responses_session_bridge_instance_id="pod-a",
         http_responses_session_bridge_advertise_base_url="http://pod-a.bridge.default.svc.cluster.local:2455",
     )
-    settings_cache = SimpleNamespace(invalidate=AsyncMock())
+    settings_cache = SimpleNamespace(
+        invalidate=AsyncMock(),
+        refresh=AsyncMock(return_value=SimpleNamespace()),
+        get=AsyncMock(return_value=SimpleNamespace()),
+    )
     rate_limit_cache = SimpleNamespace(invalidate=AsyncMock())
     usage_scheduler = _DummyScheduler()
     api_key_limit_reset_scheduler = _DummyScheduler()
@@ -1285,9 +1434,13 @@ async def test_lifespan_fails_fast_when_bridge_durable_schema_is_missing(monkeyp
         otel_enabled=False,
         otel_exporter_endpoint="",
         metrics_enabled=False,
-        shutdown_drain_timeout_seconds=0,
+        shutdown_drain_timeout_seconds=1,
     )
-    settings_cache = SimpleNamespace(invalidate=AsyncMock())
+    settings_cache = SimpleNamespace(
+        invalidate=AsyncMock(),
+        refresh=AsyncMock(return_value=SimpleNamespace()),
+        get=AsyncMock(return_value=SimpleNamespace()),
+    )
     rate_limit_cache = SimpleNamespace(invalidate=AsyncMock())
     usage_scheduler = _DummyScheduler()
     api_key_limit_reset_scheduler = _DummyScheduler()
@@ -1327,11 +1480,13 @@ async def test_lifespan_allows_missing_bridge_schema_when_fail_fast_disabled(mon
         otel_enabled=False,
         otel_exporter_endpoint="",
         metrics_enabled=False,
-        shutdown_drain_timeout_seconds=0,
+        shutdown_drain_timeout_seconds=1,
         database_migrations_fail_fast=False,
     )
     settings_cache = SimpleNamespace(
-        invalidate=AsyncMock(), get=AsyncMock(return_value=SimpleNamespace(password_hash=None))
+        invalidate=AsyncMock(),
+        refresh=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
+        get=AsyncMock(return_value=SimpleNamespace(password_hash=None)),
     )
     rate_limit_cache = SimpleNamespace(invalidate=AsyncMock())
     usage_scheduler = _DummyScheduler()

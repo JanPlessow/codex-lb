@@ -1,22 +1,19 @@
 from __future__ import annotations
 
 import sys
-import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Mapping, NoReturn, TypeVar, cast
 
 from app.core.auth.refresh import RefreshError
 from app.core.balancer import ResetPreferenceWindow, RoutingStrategy
+from app.core.balancer.types import UpstreamError
 from app.core.clients.http import lease_http_session
 from app.core.clients.proxy import (
+    UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
     ProxyResponseError,
     _as_image_fetch_session,
     _inline_input_image_urls,
-    pop_stream_timeout_overrides,
-    push_stream_timeout_overrides,
 )
-from app.core.clients.proxy import stream_responses as core_stream_responses
-from app.core.clients.proxy import thread_goal_request as core_thread_goal_request
 from app.core.clients.proxy_websocket import filter_inbound_websocket_headers
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
@@ -31,7 +28,7 @@ T = TypeVar("T")
 _HTTP_BRIDGE_STARTUP_KEEPALIVE_GRACE_SECONDS = 0.5
 _PREWARM_RESPONSE_TIMEOUT_SECONDS = 2.0
 _STREAM_KEEPALIVE_MAX_COUNT = 6
-_UPSTREAM_RESPONSE_CREATE_MAX_BYTES = get_settings().upstream_response_create_max_bytes
+_UPSTREAM_RESPONSE_CREATE_MAX_BYTES = UPSTREAM_RESPONSE_CREATE_MAX_BYTES
 
 
 def _service_module() -> Any:
@@ -65,10 +62,6 @@ def _service_get_settings() -> Any:
 
 def _service_get_settings_cache() -> Any:
     return _service_global_or("get_settings_cache", get_settings_cache)()
-
-
-def _service_time() -> Any:
-    return _service_global_or("time", time)
 
 
 def _service_lease_http_session() -> Any:
@@ -107,22 +100,6 @@ def _http_bridge_startup_keepalive_grace_seconds() -> float:
             _HTTP_BRIDGE_STARTUP_KEEPALIVE_GRACE_SECONDS,
         )
     )
-
-
-def _service_core_stream_responses() -> Any:
-    return _service_global_or("core_stream_responses", core_stream_responses)
-
-
-def _service_core_thread_goal_request() -> Any:
-    return _service_global_or("core_thread_goal_request", core_thread_goal_request)
-
-
-def _service_push_stream_timeout_overrides(**kwargs: float) -> object:
-    return _service_global_or("push_stream_timeout_overrides", push_stream_timeout_overrides)(**kwargs)
-
-
-def _service_pop_stream_timeout_overrides(token: object) -> None:
-    _service_global_or("pop_stream_timeout_overrides", pop_stream_timeout_overrides)(cast(Any, token))
 
 
 def _remaining_budget_seconds(deadline: float) -> float:
@@ -188,8 +165,8 @@ def _normalize_responses_request_payload_for_bridge(payload: ResponsesRequest) -
     )(payload)
 
 
-def _proxy_admission_wait_timeout_seconds(settings: Any | None = None) -> float:
-    return cast(Callable[[Any | None], float], _service_global("_proxy_admission_wait_timeout_seconds"))(settings)
+def _proxy_admission_wait_timeout_seconds() -> float:
+    return cast(Callable[[], float], _service_global("_proxy_admission_wait_timeout_seconds"))()
 
 
 def _maybe_log_proxy_request_payload(kind: str, payload: ResponsesRequest, headers: Mapping[str, str]) -> None:
@@ -243,8 +220,16 @@ def _responses_request_contains_input_image(*args: Any, **kwargs: Any) -> Any:
     return _service_global("_responses_request_contains_input_image")(*args, **kwargs)
 
 
+def _responses_request_requires_image_bridge_bypass(*args: Any, **kwargs: Any) -> Any:
+    return _service_global("_responses_request_requires_image_bridge_bypass")(*args, **kwargs)
+
+
 def _responses_request_uses_image_generation(*args: Any, **kwargs: Any) -> Any:
     return _service_global("_responses_request_uses_image_generation")(*args, **kwargs)
+
+
+def _input_image_request_requires_http_upstream(*args: Any, **kwargs: Any) -> Any:
+    return _service_global("_input_image_request_requires_http_upstream")(*args, **kwargs)
 
 
 def _input_prefix_matches_stored_context(*args: Any, **kwargs: Any) -> Any:
@@ -284,18 +269,27 @@ def _websocket_event_error_type(*args: Any, **kwargs: Any) -> Any:
 
 
 def _websocket_event_error_param(*args: Any, **kwargs: Any) -> Any:
+    """Resolve error-parameter extraction through the proxy service facade."""
     return _service_global("_websocket_event_error_param")(*args, **kwargs)
 
 
 def _websocket_event_error_message(*args: Any, **kwargs: Any) -> Any:
+    """Resolve upstream error-message extraction through the proxy service facade."""
     return _service_global("_websocket_event_error_message")(*args, **kwargs)
 
 
+def _websocket_event_upstream_error(event_type: str | None, payload: dict[str, JsonValue] | None) -> UpstreamError:
+    """Resolve the shared error converter through the proxy service facade."""
+    return cast(UpstreamError, _service_global("_websocket_event_upstream_error")(event_type, payload))
+
+
 def _build_rewritten_stream_response_failed_event(*args: Any, **kwargs: Any) -> Any:
+    """Resolve terminal-failure event rewriting through the proxy service facade."""
     return _service_global("_build_rewritten_stream_response_failed_event")(*args, **kwargs)
 
 
 def _openai_error_envelope_from_response_failed_payload(*args: Any, **kwargs: Any) -> Any:
+    """Resolve response.failed error conversion through the proxy service facade."""
     return _service_global("_openai_error_envelope_from_response_failed_payload")(*args, **kwargs)
 
 

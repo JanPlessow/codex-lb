@@ -300,7 +300,7 @@ async def test_v1_responses_preserves_explicit_prompt_cache_for_model_source(asy
         return source, model
 
     async def fake_source_response(
-        request, payload, *, source, api_key, rate_limit_headers, pre_normalization_effort=None
+        request, payload, *, source, api_key, rate_limit_headers, pre_normalization_effort=None, **_kwargs
     ):
         seen["payload"] = payload.model_dump_for_forwarding()
         return JSONResponse({"id": "resp_prompt_cache_source", "status": "completed", "output": []})
@@ -666,6 +666,74 @@ async def test_v1_chat_completions_maps_response_format(async_client, monkeypatc
     assert text.format is not None
     assert text.format.type == "json_schema"
     assert text.format.name == "result_schema"
+
+
+@pytest.mark.asyncio
+async def test_v1_chat_completions_json_object_keeps_json_instruction_in_input(async_client, monkeypatch):
+    """JSON mode is accepted upstream only when an input message mentions JSON.
+
+    A client that asks for JSON only in its system message used to get a 400,
+    because the system message moved into top-level ``instructions``.
+    """
+    await _import_account(async_client, "acc_chat_json_object", "chat-json-object@example.com")
+
+    seen = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen["payload"] = payload
+        yield _completed_event("resp_chat_json_object")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {
+        "model": "gpt-5.2",
+        "messages": [
+            {"role": "system", "content": "Reply with a JSON object."},
+            {"role": "user", "content": "Say hello."},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    resp = await async_client.post("/v1/chat/completions", json=payload)
+
+    assert resp.status_code == 200
+    forwarded = seen["payload"].to_payload()
+    assert forwarded["instructions"] == ""
+    assert forwarded["input"] == [
+        {"role": "developer", "content": [{"type": "input_text", "text": "Reply with a JSON object."}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Say hello."}]},
+    ]
+    assert forwarded["text"] == {"format": {"type": "json_object"}}
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_json_object_keeps_json_instruction_in_input(async_client, monkeypatch):
+    await _import_account(async_client, "acc_responses_json_object", "responses-json-object@example.com")
+
+    seen = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False):
+        seen["payload"] = payload
+        yield _completed_event("resp_responses_json_object")
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    payload = {
+        "model": "gpt-5.2",
+        "input": [
+            {"role": "system", "content": "Reply with a JSON object."},
+            {"role": "user", "content": "Say hello."},
+        ],
+        "text": {"format": {"type": "json_object"}},
+    }
+    resp = await async_client.post("/v1/responses", json=payload)
+
+    assert resp.status_code == 200
+    forwarded = seen["payload"].to_payload()
+    assert forwarded["instructions"] == ""
+    assert forwarded["input"] == [
+        {"role": "developer", "content": "Reply with a JSON object."},
+        {"role": "user", "content": "Say hello."},
+    ]
 
 
 @pytest.mark.asyncio

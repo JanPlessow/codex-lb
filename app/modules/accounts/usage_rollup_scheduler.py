@@ -1,31 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import importlib
 import logging
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Protocol, TypeVar, cast
 
+from app.core.scheduling.leader_election_handle import get_leader_election as _get_leader_election
+from app.core.scheduling.task_shutdown import stop_task_after_grace
 from app.modules.accounts.usage_rollup import run_fold_pass
 from app.modules.accounts.usage_time_rollup import run_conversation_fold_pass, run_hourly_fold_pass
+from app.modules.reports.rollup import run_report_fold_pass
 
 logger = logging.getLogger(__name__)
 
 FOLD_INTERVAL_SECONDS = 900
-
-
-_T = TypeVar("_T")
-
-
-class _LeaderElectionLike(Protocol):
-    async def run_if_leader(self, fn: Callable[[], Awaitable[_T]]) -> _T | None: ...
-
-
-def _get_leader_election() -> _LeaderElectionLike:
-    module = importlib.import_module("app.core.scheduling.leader_election")
-    return cast(_LeaderElectionLike, module.get_leader_election())
 
 
 @dataclass(slots=True)
@@ -45,9 +32,7 @@ class AccountUsageRollupScheduler:
         if not self._task:
             return
         self._stop.set()
-        self._task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._task
+        await stop_task_after_grace(self._task)
         self._task = None
 
     async def _run_loop(self) -> None:
@@ -78,6 +63,10 @@ class AccountUsageRollupScheduler:
                 await run_conversation_fold_pass()
             except Exception:
                 logger.exception("Conversation rollup fold pass failed")
+            try:
+                await run_report_fold_pass()
+            except Exception:
+                logger.exception("Report rollup fold pass failed")
 
 
 def build_account_usage_rollup_scheduler() -> AccountUsageRollupScheduler:

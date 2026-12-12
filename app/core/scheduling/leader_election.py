@@ -7,12 +7,13 @@ from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 from sqlalchemy import Float, Result, bindparam, delete, text
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config.settings import get_settings
+from app.core.scheduling.task_shutdown import stop_task_after_grace
 from app.db.models import SchedulerLeader
 from app.db.session import get_background_session
+from app.db.sqlite_lock_retry import is_sqlite_lock_error, sqlite_error_name
 
 logger = logging.getLogger(__name__)
 
@@ -173,26 +174,6 @@ def _dialect_name(session: AsyncSession) -> str:
     return session.get_bind().dialect.name
 
 
-def _is_locked_error(exc: BaseException) -> bool:
-    """Return ``True`` for a transient SQLite ``database is locked``/``busy``.
-
-    A shared SQLite file has a single writer; even with the connection-level
-    ``busy_timeout`` a best-effort lease write (renewal or release) can still
-    lose the race for the write lock against the app's other DB work — or, in
-    the test suite, against schema teardown's ``DROP TABLE`` — and surface as
-    ``sqlite3.OperationalError: database is locked``. On the best-effort
-    shutdown paths this is not a lease-release failure: the lease simply expires
-    after its TTL (release) or is retried on the next cadence (renewal), so it
-    is swallowed and logged at DEBUG rather than spamming warnings. Only
-    ``OperationalError`` carrying the locked/busy text qualifies; every other
-    error keeps its original WARNING so genuine faults stay visible.
-    """
-    if not isinstance(exc, OperationalError):
-        return False
-    message = str(exc.orig if exc.orig is not None else exc).lower()
-    return "database is locked" in message or "database is busy" in message
-
-
 def _returned_remaining(result: Result[Any]) -> float | None:
     """Return the DB-computed remaining lease seconds, or ``None`` on no-match.
 
@@ -223,8 +204,9 @@ class LeaderElection:
         # more, never less. A transient acquisition failure observed before
         # this deadline passes must not demote an already-held lease.
         self._lease_deadline: float | None = None
-        # Gated bodies that were detached after the cancellation grace and may
-        # still be draining shielded singleton work as the (former) leader.
+        # Gated bodies that are draining after cancellation (and remain tracked
+        # once detached past the cancellation grace) and may still be running
+        # shielded singleton work as the (former) leader.
         self._detached_bodies: set[asyncio.Task[Any]] = set()
         # Renewal tasks abandoned after their time-box elapsed. The heartbeat
         # must not await a stalled renewal's (possibly hung) cancellation
@@ -408,8 +390,8 @@ class LeaderElection:
         self._lease_deadline = renew_anchor + remaining
         return True
 
-    async def release(self) -> None:
-        """Delete the lease row we hold so followers can take over immediately.
+    async def release(self) -> bool:
+        """Delete the lease row we hold and report whether release completed.
 
         Bodies detached after the cancellation grace may still be draining
         shielded singleton work as the former leader, so the early release
@@ -445,7 +427,7 @@ class LeaderElection:
         settings = get_settings()
         if not settings.leader_election_enabled:
             await self._stop_release_keeper()
-            return
+            return True
         await self._stop_release_keeper()
         if not await self._drain_detached_bodies():
             logger.warning(
@@ -453,7 +435,7 @@ class LeaderElection:
                 "draining after %.1fs; the lease will expire after its TTL",
                 _RELEASE_DRAIN_GRACE_SECONDS,
             )
-            return
+            return False
         try:
             async with get_background_session() as session:
                 await session.execute(
@@ -464,20 +446,26 @@ class LeaderElection:
                 )
                 await session.commit()
         except Exception as exc:
-            # A transient ``database is locked`` while deleting the row is not a
-            # release failure: the row is simply left in place and the lease
-            # expires after its TTL, exactly the fallback the caller already
-            # tolerates. Swallow it at DEBUG so shutdown never spams warnings on
-            # SQLite write contention; surface anything else as before.
-            if _is_locked_error(exc):
+            # A transient SQLite write-lock failure while deleting the row is
+            # not a release failure: the row is simply left in place and the
+            # lease expires after its TTL, exactly the fallback the caller
+            # already tolerates. Swallow it at DEBUG so shutdown never spams
+            # warnings on SQLite write contention; surface anything else as
+            # before. Shutdown is one-shot — there is no next release — so this
+            # site deliberately does NOT retry; ``sqlite_errorname`` is logged
+            # so an occurrence still says which mechanism held the slot.
+            if is_sqlite_lock_error(exc):
                 logger.debug(
                     "Leader lease release contended on a locked database; leaving the row "
-                    "to expire after its TTL leader_id=%s",
+                    "to expire after its TTL leader_id=%s sqlite_errorname=%s",
                     self._leader_id,
+                    sqlite_error_name(exc),
                     exc_info=True,
                 )
-                return
+                return False
             logger.warning("Failed to release scheduler leader lease", exc_info=True)
+            return False
+        return True
 
     def start_release_keeper(self) -> None:
         """Start the single lease-renewal keeper for the graceful-shutdown window.
@@ -548,11 +536,11 @@ class LeaderElection:
             return
         if stop is not None:
             stop.set()
-        keeper.cancel()
         try:
-            await keeper
-        except asyncio.CancelledError:
-            pass
+            # Plain grace and a full await of the cancelled keeper: release()
+            # relies on exactly one renewal owner, and its own 10s deadline
+            # (app/main.py) already bounds this wait.
+            await stop_task_after_grace(keeper, await_cancellation=True)
         except Exception:
             logger.warning("Scheduler leader lease keeper failed during shutdown", exc_info=True)
 
@@ -843,22 +831,34 @@ class LeaderElection:
         and usage refresh singleflights) and drain them after a cancellation
         request, so this uses ``asyncio.wait`` (which does not re-cancel on
         timeout) and detaches the task after the grace instead of blocking on
-        the shielded upstream call. A detached task keeps draining in the
-        background bounded by the underlying operation's own timeout; it is
-        tracked so ``release`` will not hand the lease over while it may still
-        run, and its outcome is logged from a done callback so failures are
-        still observed.
+        the shielded upstream call. The body is registered in
+        ``_detached_bodies`` BEFORE awaiting the grace so that if a caller's
+        shorter bounded stop returns while this grace wait is still running,
+        ``release()`` already sees the draining body and does not delete the
+        lease row prematurely. A task still running after the grace stays in
+        ``_detached_bodies`` with ``_on_detached_body_done`` so its outcome is
+        logged and ``release`` keeps waiting/renewing for it.
         """
+        self._detached_bodies.add(task)
+        task.add_done_callback(self._detached_bodies.discard)
         task.cancel()
-        _, pending = await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+        try:
+            _, pending = await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+        except BaseException:
+            if not task.done():
+                task.remove_done_callback(self._detached_bodies.discard)
+                task.add_done_callback(self._on_detached_body_done)
+            raise
         if pending:
-            self._detached_bodies.add(task)
+            task.remove_done_callback(self._detached_bodies.discard)
             task.add_done_callback(self._on_detached_body_done)
             logger.warning(
                 "Leader-gated task still draining shielded work %.1fs after cancellation; detaching",
                 _CANCEL_GRACE_SECONDS,
             )
             return
+        self._detached_bodies.discard(task)
+        task.remove_done_callback(self._detached_bodies.discard)
         if task.cancelled():
             return
         exc = task.exception()
@@ -963,13 +963,18 @@ class LeaderElection:
         except Exception as exc:
             # This renewal is best-effort: the caller (the release keeper and the
             # drain loop) treats a ``False`` as "not renewed this cadence" and
-            # renews again on the next tick, so a transient ``database is locked``
-            # must not raise out of the shutdown path nor spam warnings. Log it at
-            # DEBUG and let the next cadence retry; surface other errors as before.
-            if _is_locked_error(exc):
+            # renews again on the next tick, so a transient SQLite write-lock
+            # failure must not raise out of the shutdown path nor spam warnings.
+            # Failing fast IS the retry here — an in-place retry would hold the
+            # cadence past its deadline — so log it at DEBUG with the driver's
+            # ``sqlite_errorname`` and let the next tick try; surface other
+            # errors as before.
+            if is_sqlite_lock_error(exc):
                 logger.debug(
-                    "Leader lease renewal contended on a locked database; will retry next cadence leader_id=%s",
+                    "Leader lease renewal contended on a locked database; will retry next cadence "
+                    "leader_id=%s sqlite_errorname=%s",
                     self._leader_id,
+                    sqlite_error_name(exc),
                     exc_info=True,
                 )
                 return False

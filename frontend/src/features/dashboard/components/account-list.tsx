@@ -15,6 +15,7 @@ import {
 import type { AccountSummary } from "@/features/dashboard/schemas";
 import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
 import { usePrivacyStore } from "@/hooks/use-privacy";
+import { useSmoothPercent } from "@/hooks/use-smooth-percent";
 import { cn } from "@/lib/utils";
 import { formatCompactAccountId } from "@/utils/account-identifiers";
 import { normalizeStatus, quotaBarColor, quotaBarTrack } from "@/utils/account-status";
@@ -28,10 +29,13 @@ import {
 
 const ACCOUNT_LIST_VISIBLE_ROWS = 8;
 const ACCOUNT_LIST_ROW_HEIGHT_REM = 4.5;
-const ACCOUNT_LIST_COLUMNS = "minmax(13rem,1.3fr) 7.75rem 5rem minmax(14rem,1.2fr) 7.5rem 7.5rem minmax(8rem,0.8fr) 6.5rem";
+const ACCOUNT_LIST_COLUMNS = "minmax(13rem,1.3fr) 7.75rem 5rem minmax(14rem,1.2fr) 7.5rem 7.5rem minmax(8rem,0.8fr) 8rem";
+const ACCOUNT_COMPACT_COLUMNS = "minmax(8rem,1fr) 7.75rem 4rem 11.5rem";
 
 type AccountListProps = {
   accounts: AccountSummary[];
+  expanded?: boolean;
+  compact?: boolean;
   readOnly?: boolean;
   sort?: AccountListSort;
   onSortChange?: (sort: AccountListSort) => void;
@@ -65,6 +69,10 @@ const SORTABLE_HEADER_KEY: Record<AccountListSortKey, string> = {
   warmup: "dashboard.accountList.headers.warmup",
 };
 
+const COMPACT_HEADERS = SORTABLE_HEADERS.filter(({ key }) =>
+  key === "account" || key === "status" || key === "plan" || key === "quota",
+);
+
 function formatWarmupWindow(window: string): string {
   return window === "primary" || window === "primary_idle" ? "5h" : "weekly";
 }
@@ -73,7 +81,7 @@ function quotaLabel(label: string, percent: number | null, resetAt: string | nul
   return {
     label,
     percent,
-    percentLabel: formatPercentNullable(percent),
+    percentLabel: formatPercentNullable(percent, 1),
     resetLabel: formatQuotaResetLabel(resetAt ?? null),
   };
 }
@@ -232,11 +240,39 @@ function SortHeader({
   );
 }
 
-function AccountQuotaCells({ account }: { account: AccountSummary }) {
+function AccountQuotaCells({ account, compact = false }: { account: AccountSummary; compact?: boolean }) {
   const { t } = useTranslation();
+  const primaryState = useSmoothPercent(account.usage?.primaryRemainingPercent ?? null);
+  const secondaryState = useSmoothPercent(account.usage?.secondaryRemainingPercent ?? null);
+  const monthlyState = useSmoothPercent(account.usage?.monthlyRemainingPercent ?? null);
+  const hasPrimaryWindow = account.windowMinutesPrimary != null || primaryState.everKnown;
+  const hasSecondaryWindow = account.windowMinutesSecondary != null || secondaryState.everKnown;
+  const hasMonthlyWindow = account.windowMinutesMonthly != null || monthlyState.everKnown;
+  const monthlyOnly = hasMonthlyWindow && !hasPrimaryWindow && !hasSecondaryWindow;
+  const weeklyOnly = !hasPrimaryWindow && hasSecondaryWindow;
+  const quotas = monthlyOnly
+    ? [quotaLabel("Monthly", monthlyState.percent, account.resetAtMonthly)]
+    : weeklyOnly
+      ? [quotaLabel("Weekly", secondaryState.percent, account.resetAtSecondary)]
+      : [
+          quotaLabel("5h", primaryState.percent, account.resetAtPrimary),
+          quotaLabel("Weekly", secondaryState.percent, account.resetAtSecondary),
+        ];
+  if (compact) {
+    return (
+      <div className="grid gap-1 whitespace-nowrap text-xs tabular-nums">
+        {quotas.map((quota) => (
+          <span key={quota.label}>
+            <span className="text-muted-foreground">{localizedQuotaLabel(quota.label, t)} </span>
+            <span className="font-medium">{quota.percentLabel}</span>
+          </span>
+        ))}
+      </div>
+    );
+  }
   return (
     <div className="grid gap-1.5 text-xs">
-      {accountQuotaLabels(account).map((quota) => (
+      {quotas.map((quota) => (
         <div key={quota.label} className="grid grid-cols-[2.75rem_minmax(3rem,auto)_minmax(2.75rem,0.45fr)_minmax(0,1fr)] items-center gap-2">
           <span className="text-muted-foreground">{localizedQuotaLabel(quota.label, t)}</span>
           <span className="font-medium tabular-nums text-foreground">{quota.percentLabel}</span>
@@ -260,7 +296,7 @@ function QuotaMeter({ percent }: { percent: number | null }) {
       data-testid="account-list-quota-meter"
     >
       <div
-        className={cn("h-full rounded-full transition-all duration-500 ease-out", quotaBarColor(clamped))}
+        className={cn("h-full rounded-full transition-colors duration-500 ease-out", quotaBarColor(clamped))}
         style={{ width: `${clamped}%` }}
       />
     </div>
@@ -269,6 +305,8 @@ function QuotaMeter({ percent }: { percent: number | null }) {
 
 export function AccountList({
   accounts,
+  expanded = false,
+  compact = false,
   readOnly = false,
   sort: controlledSort,
   onSortChange,
@@ -278,7 +316,10 @@ export function AccountList({
   const dateDisplayFormat = useDateDisplayFormatStore((state) => state.dateDisplayFormat);
   const blurred = usePrivacyStore((s) => s.blurred);
   const [uncontrolledSort, setUncontrolledSort] = useState<AccountListSort>(null);
-  const sort = controlledSort === undefined ? uncontrolledSort : controlledSort;
+  const selectedSort = controlledSort === undefined ? uncontrolledSort : controlledSort;
+  const sort = compact && !COMPACT_HEADERS.some(({ key }) => key === selectedSort?.key)
+    ? null
+    : selectedSort;
   const sortedAccounts = useMemo(() => {
     if (!sort) {
       return accounts;
@@ -314,14 +355,83 @@ export function AccountList({
     );
   }
 
+  if (compact) {
+    const midpoint = Math.ceil(sortedAccounts.length / 2);
+    const columns = [sortedAccounts.slice(0, midpoint), sortedAccounts.slice(midpoint)]
+      .filter((column) => column.length > 0);
+
+    return (
+      <div
+        data-testid="dashboard-account-compact"
+        className={expanded ? undefined : "overflow-x-auto"}
+      >
+        <div
+          className={cn("grid min-w-[36rem] items-start gap-4 xl:grid-cols-2", !expanded && "max-h-[36rem] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden")}
+        >
+          {columns.map((column, columnIndex) => (
+            <div key={columnIndex} className="min-w-0">
+              <div
+                className="sticky top-0 z-10 grid gap-3 rounded-t-lg border bg-card px-4 py-3 text-[11px] font-medium uppercase tracking-wider"
+                style={{ gridTemplateColumns: ACCOUNT_COMPACT_COLUMNS }}
+              >
+                {COMPACT_HEADERS.map(({ key, label }) => (
+                  <SortHeader
+                    key={key}
+                    label={t(SORTABLE_HEADER_KEY[key], { defaultValue: label })}
+                    sortKey={key}
+                    activeSort={sort}
+                    onSort={handleSort}
+                  />
+                ))}
+              </div>
+              <div className="rounded-b-lg border-x border-b bg-card">
+                {column.map((account) => (
+                  <div
+                    key={account.accountId}
+                    data-testid="account-compact-row"
+                    className="grid h-14 items-center gap-3 border-b px-4 text-xs last:border-b-0"
+                    style={{ gridTemplateColumns: ACCOUNT_COMPACT_COLUMNS }}
+                  >
+                    <button
+                      type="button"
+                      className="min-w-0 text-left hover:underline"
+                      onClick={() => onAction?.(account, "details")}
+                    >
+                      <span className={cn("block truncate font-medium", blurred && "privacy-blur")}>
+                        {accountTitle(account)}
+                      </span>
+                      <span className="mt-1 block truncate text-[11px] text-muted-foreground">
+                        {account.displayName && account.displayName !== account.email ? (
+                          <>
+                            <span className={blurred ? "privacy-blur" : undefined}>{account.email}</span>
+                            {account.isEmailDuplicate ? ` | ${formatCompactAccountId(account.accountId)}` : ""}
+                          </>
+                        ) : (
+                          t("dashboard.accountList.idShort", { id: formatCompactAccountId(account.accountId) })
+                        )}
+                      </span>
+                    </button>
+                    <StatusBadge status={normalizeStatus(account.status)} />
+                    <span className="truncate text-muted-foreground">{formatSlug(account.planType)}</span>
+                    <AccountQuotaCells account={account} compact />
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       data-testid="dashboard-account-list"
-      className="overflow-x-auto rounded-lg border bg-card"
+      className={cn("bg-card", expanded ? "min-w-[76rem]" : "overflow-x-auto rounded-lg border")}
     >
       <div
-        className="min-w-[76rem] divide-y overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        style={{ maxHeight: `${ACCOUNT_LIST_VISIBLE_ROWS * ACCOUNT_LIST_ROW_HEIGHT_REM}rem` }}
+        className={cn("min-w-[76rem] divide-y", !expanded && "overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden")}
+        style={expanded ? undefined : { maxHeight: `${ACCOUNT_LIST_VISIBLE_ROWS * ACCOUNT_LIST_ROW_HEIGHT_REM}rem` }}
       >
         <div
           className="sticky top-0 z-10 grid gap-3 border-b bg-card/95 px-3 py-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground backdrop-blur supports-[backdrop-filter]:bg-card/85"
@@ -402,7 +512,7 @@ export function AccountList({
 	                </p>
                 <p className="truncate text-[11px] text-muted-foreground">{warmupDetail}</p>
               </div>
-              <div className="flex justify-end gap-1">
+              <div className="flex flex-wrap justify-end gap-1">
                 <Button
                   type="button"
                   size="sm"
@@ -455,7 +565,7 @@ export function AccountList({
                 >
                   <Zap className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
-                {status === "paused" ? (
+                {status === "paused" || status === "deactivated" ? (
                   <Button
                     type="button"
                     size="sm"

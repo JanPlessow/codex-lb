@@ -1,22 +1,27 @@
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import errno
 import gzip
 import json
 import os
 import queue
+import re
 import stat
 import threading
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
+
+import pytest
 
 from app.core import conversation_archive
 from app.core.utils.request_id import reset_request_id, set_request_id
-from app.modules.conversation_archive import api as conversation_archive_api
 from app.modules.conversation_archive import service as conversation_archive_service
 
 
@@ -375,30 +380,6 @@ def test_archive_stop_writer_drains_queue_before_sentinel(monkeypatch):
     assert events == ["queue.join", "queue.put_sentinel", "thread.join"]
 
 
-def test_archive_file_listing_runs_sync(monkeypatch):
-    called: list[object] = []
-    modified_at = datetime.fromisoformat("2026-05-16T00:00:00+00:00")
-    archive_file = conversation_archive_service.ConversationArchiveFile(
-        name="2026-05-16T00.jsonl.gz",
-        date="2026-05-16T00",
-        size_bytes=123,
-        compressed=True,
-        modified_at=modified_at,
-    )
-
-    monkeypatch.setattr(
-        conversation_archive_api.service,
-        "list_archive_files",
-        lambda: called.append("service") or [archive_file],
-    )
-
-    [response] = conversation_archive_api.list_conversation_archive_files()
-
-    assert called == ["service"]
-    assert response.name == "2026-05-16T00.jsonl.gz"
-    assert response.modified_at == modified_at
-
-
 def test_archive_appends_complete_gzip_members(monkeypatch, tmp_path):
     monkeypatch.setattr(
         conversation_archive,
@@ -483,7 +464,6 @@ def test_archive_path_expands_user_home(monkeypatch, tmp_path):
 
 def test_archive_writer_recovers_corrupt_gzip_tail_before_append(tmp_path):
     path = tmp_path / "2026-04-30.jsonl.gz"
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
     path.write_bytes(
         gzip.compress(json.dumps({"request_id": "req_ok", "payload": "old"}).encode("utf-8") + b"\n")
         + b"not a complete gzip member"
@@ -500,13 +480,13 @@ def test_archive_writer_recovers_corrupt_gzip_tail_before_append(tmp_path):
 
 def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
     path = tmp_path / "2026-04-30T12.jsonl.gz"
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
     path.write_bytes(gzip.compress(json.dumps({"request_id": "req_ok"}).encode("utf-8") + b"\n"))
     calls = 0
 
-    def fake_readable(read_path: Path) -> bool:
+    def fake_readable(read_path: Path, *, offset: int) -> bool:
         nonlocal calls
         assert read_path == path
+        assert offset == 0
         calls += 1
         return True
 
@@ -518,10 +498,99 @@ def test_archive_recovery_check_runs_once_per_file(monkeypatch, tmp_path):
     assert calls == 1
 
 
+@pytest.mark.parametrize("corrupt_peer_suffix", [False, True])
+def test_alternating_replica_writes_validate_only_peer_members(monkeypatch, tmp_path, corrupt_peer_suffix):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    (tmp_path / ".enable-zstd-sealing").touch()
+    replica_caches = [{}, {}]
+    offsets = []
+    readable = conversation_archive._gzip_archive_is_readable
+
+    def record_offset(read_path: Path, *, offset: int) -> bool:
+        assert read_path == path
+        offsets.append(offset)
+        return readable(read_path, offset=offset)
+
+    monkeypatch.setattr(conversation_archive, "_gzip_archive_is_readable", record_offset)
+
+    def append(replica: int, request_id: str) -> int:
+        monkeypatch.setattr(conversation_archive, "_RECOVERY_CHECKED_PATHS", replica_caches[replica])
+        conversation_archive._append_record(path, {"request_id": request_id})
+        return path.stat().st_size
+
+    first_boundary = append(0, "first")
+    second_boundary = append(1, "second")
+    third_boundary = append(0, "third")
+    append(1, "fourth")
+    assert offsets == [0, first_boundary, second_boundary]
+
+    if corrupt_peer_suffix:
+        with path.open("ab") as fh:
+            fh.write(b"\x1f\x8b\x08truncated-member")
+        corrupt_bytes = path.read_bytes()
+    append(0, "fifth")
+    assert offsets == [0, first_boundary, second_boundary, third_boundary]
+    append(0, "sixth")
+    assert offsets == [0, first_boundary, second_boundary, third_boundary]
+    assert [record["request_id"] for record in _archive_records(tmp_path)] == [
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+        "sixth",
+    ]
+    backups = list(tmp_path.glob("*.corrupt-*"))
+    if corrupt_peer_suffix:
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == corrupt_bytes
+    else:
+        assert not backups
+
+
+def test_mixed_version_growth_keeps_validated_boundary_until_opt_in(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    cache = {}
+    monkeypatch.setattr(conversation_archive, "_RECOVERY_CHECKED_PATHS", cache)
+    conversation_archive._append_record(path, {"request_id": "first"})
+    boundary = cache[path.resolve()]
+    _write_gzip_record(path, {"request_id": "legacy"})
+
+    offsets = []
+    readable = conversation_archive._gzip_archive_is_readable
+
+    def record_offset(read_path: Path, *, offset: int) -> bool:
+        offsets.append(offset)
+        return readable(read_path, offset=offset)
+
+    monkeypatch.setattr(conversation_archive, "_gzip_archive_is_readable", record_offset)
+    conversation_archive._append_record(path, {"request_id": "mixed"})
+    assert offsets == []
+    assert cache[path.resolve()] == boundary
+
+    (tmp_path / ".enable-zstd-sealing").touch()
+    conversation_archive._append_record(path, {"request_id": "opted-in"})
+    assert offsets == [boundary[2]]
+    assert [record["request_id"] for record in _archive_records(tmp_path)] == ["first", "legacy", "mixed", "opted-in"]
+
+
+def test_mixed_version_growth_does_not_quarantine_an_incomplete_peer_member(tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    conversation_archive._append_record(path, {"request_id": "first"})
+    partial = path.read_bytes() + b"\x1f\x8b\x08"
+    with path.open("ab") as fh:
+        fh.write(b"\x1f\x8b\x08")
+
+    conversation_archive._append_record(path, {"request_id": "mixed"})
+
+    assert path.read_bytes().startswith(partial)
+    assert path.stat().st_size > len(partial)
+    assert not list(tmp_path.glob("*.corrupt-*"))
+
+
 def test_archive_write_failure_forgets_prior_recovery_check(monkeypatch, tmp_path):
     path = tmp_path / "2026-04-30T12.jsonl.gz"
     path.write_bytes(gzip.compress(json.dumps({"request_id": "req_ok"}).encode("utf-8") + b"\n"))
-    conversation_archive._RECOVERY_CHECKED_PATHS.discard(path.resolve())
 
     conversation_archive._append_record(path, {"request_id": "req_new_1"})
     assert path.resolve() in conversation_archive._RECOVERY_CHECKED_PATHS
@@ -691,12 +760,6 @@ def test_archive_service_reads_gzip_and_legacy_jsonl(monkeypatch, tmp_path):
             )
             + "\n"
         )
-
-    files = conversation_archive_service.list_archive_files()
-    assert [file.name for file in files] == ["2026-04-29T10.jsonl.gz", "2026-04-28.jsonl"]
-    assert [file.date for file in files] == ["2026-04-29T10", "2026-04-28"]
-    assert files[0].compressed is True
-    assert files[1].compressed is False
 
     page = conversation_archive_service.read_archive_records(
         filename="2026-04-29T10.jsonl.gz",
@@ -891,8 +954,9 @@ def test_archive_service_expands_user_home(monkeypatch, tmp_path):
         lambda: _ArchiveSettings(enabled=True, directory=Path("~/archive")),
     )
 
-    [file] = conversation_archive_service.list_archive_files()
-    assert file.name == archive_path.name
+    page = conversation_archive_service.read_archive_records(filename=archive_path.name, limit=10, offset=0)
+    assert page.total == 1
+    assert page.records[0]["_archive_file"] == archive_path.name
 
 
 def test_archive_service_keeps_readable_records_before_corrupt_gzip_tail(monkeypatch, tmp_path):
@@ -933,3 +997,232 @@ def test_archive_service_rejects_path_traversal(monkeypatch, tmp_path):
         pass
     else:
         raise AssertionError("expected invalid archive file error")
+
+
+# M5 conversation archive: the toggle is dashboard-managed and resolved from the
+# settings-cache snapshot (never the database) at the single ``archive_enabled``
+# gate every ``archive_*`` call site goes through.
+_UPSTREAM_CLIENT_CALL_SITES = {
+    "app/core/clients/proxy.py": 15,
+    "app/core/clients/proxy_websocket.py": 5,
+}
+_ARCHIVE_CALL_RE = re.compile(r"\barchive_(?:json|text|bytes)\(")
+
+
+class _CachedRow:
+    def __init__(self, row: object | None) -> None:
+        self._row = row
+
+    def cached_row(self) -> object | None:
+        return self._row
+
+
+def test_archive_enabled_falls_back_to_environment_before_the_cache_loaded(monkeypatch, tmp_path):
+    """``cached_row()`` is None until the first settings load: the env alias decides."""
+    monkeypatch.setattr(conversation_archive, "get_settings_cache", lambda: _CachedRow(None))
+
+    monkeypatch.setattr(
+        conversation_archive, "get_settings", lambda: _ArchiveSettings(enabled=True, directory=tmp_path)
+    )
+    assert conversation_archive.archive_enabled() is True
+
+    monkeypatch.setattr(
+        conversation_archive, "get_settings", lambda: _ArchiveSettings(enabled=False, directory=tmp_path)
+    )
+    assert conversation_archive.archive_enabled() is False
+
+
+@pytest.mark.parametrize(
+    ("column", "env", "expected"),
+    [
+        (None, False, False),
+        (None, True, True),
+        (True, False, True),
+        (False, True, False),
+    ],
+)
+def test_archive_enabled_prefers_the_dashboard_row_over_the_environment(
+    monkeypatch, tmp_path, column: bool | None, env: bool, expected: bool
+):
+    monkeypatch.setattr(conversation_archive, "get_settings", lambda: _ArchiveSettings(enabled=env, directory=tmp_path))
+    row = SimpleNamespace(conversation_archive_enabled=column)
+    monkeypatch.setattr(conversation_archive, "get_settings_cache", lambda: _CachedRow(row))
+
+    assert conversation_archive.archive_enabled() is expected
+    assert (
+        conversation_archive.resolve_archive_enabled(row, _ArchiveSettings(enabled=env, directory=tmp_path)) is expected
+    )
+
+
+def test_archive_enabled_tolerates_a_row_without_the_column(monkeypatch, tmp_path):
+    """Partial fakes / rows loaded before the migration resolve to the env layer."""
+    monkeypatch.setattr(
+        conversation_archive, "get_settings", lambda: _ArchiveSettings(enabled=True, directory=tmp_path)
+    )
+    monkeypatch.setattr(conversation_archive, "get_settings_cache", lambda: _CachedRow(object()))
+
+    assert conversation_archive.archive_enabled() is True
+
+
+def test_dashboard_row_disables_archiving_even_when_the_environment_enables_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        conversation_archive, "get_settings", lambda: _ArchiveSettings(enabled=True, directory=tmp_path)
+    )
+    monkeypatch.setattr(
+        conversation_archive,
+        "get_settings_cache",
+        lambda: _CachedRow(SimpleNamespace(conversation_archive_enabled=False)),
+    )
+
+    conversation_archive.archive_json(direction="codex_to_server", kind="responses", transport="http", payload={"a": 1})
+    conversation_archive.flush_archive_writer()
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_suppression_excludes_generated_traffic_without_changing_the_setting(monkeypatch, tmp_path):
+    """Operator diagnostics generate their own payloads; the archive records what
+    Codex and the upstream said, so that traffic is excluded at the same gate."""
+
+    monkeypatch.setattr(
+        conversation_archive, "get_settings", lambda: _ArchiveSettings(enabled=True, directory=tmp_path)
+    )
+    monkeypatch.setattr(conversation_archive, "get_settings_cache", lambda: _CachedRow(None))
+
+    assert conversation_archive.archive_enabled() is True
+    with conversation_archive.suppress_conversation_archive():
+        assert conversation_archive.archive_enabled() is False
+        conversation_archive.archive_json(
+            direction="codex_to_server", kind="responses", transport="http", payload={"filler": "x"}
+        )
+    conversation_archive.flush_archive_writer()
+
+    assert conversation_archive.archive_enabled() is True
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_suppression_does_not_reach_a_request_already_in_flight(monkeypatch, tmp_path):
+    """Context-scoped, not global: a real request that was already running when
+    the diagnostic started keeps being archived."""
+
+    monkeypatch.setattr(
+        conversation_archive, "get_settings", lambda: _ArchiveSettings(enabled=True, directory=tmp_path)
+    )
+    monkeypatch.setattr(conversation_archive, "get_settings_cache", lambda: _CachedRow(None))
+
+    observed: list[bool] = []
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def _concurrent_request() -> None:
+        started.set()
+        await resume.wait()
+        observed.append(conversation_archive.archive_enabled())
+
+    task = asyncio.create_task(_concurrent_request())
+    await started.wait()
+    with conversation_archive.suppress_conversation_archive():
+        assert conversation_archive.archive_enabled() is False
+        resume.set()
+        await task
+
+    assert observed == [True]
+
+
+def test_upstream_client_call_sites_are_unchanged_and_do_not_read_the_toggle():
+    """Grep gate: the 15 + 5 ``archive_*`` call sites keep going through ``archive_enabled()``.
+
+    The dashboard migration changed only that gate; a call site that resolves
+    the toggle itself (``conversation_archive_enabled`` / ``archive_enabled(``)
+    would bypass the snapshot precedence.
+    """
+    root = Path(conversation_archive.__file__).resolve().parents[2]
+    for relative, expected_calls in _UPSTREAM_CLIENT_CALL_SITES.items():
+        source = (root / relative).read_text(encoding="utf-8")
+        assert len(_ARCHIVE_CALL_RE.findall(source)) == expected_calls, relative
+        assert "conversation_archive_enabled" not in source, relative
+        assert "archive_enabled(" not in source, relative
+
+
+# end M5 conversation archive
+
+
+def test_seal_rechecks_quiet_age_after_append_lock(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    _write_gzip_record(path, {"request_id": "first"})
+    os.utime(path, (1000, 1000))
+    monkeypatch.setattr(conversation_archive.time, "time", lambda: 2000.0)
+    original_lock = conversation_archive._archive_file_lock
+
+    @contextlib.contextmanager
+    def refreshed_lock(lock_path):
+        with original_lock(lock_path):
+            if lock_path.name == conversation_archive._APPEND_LOCK_NAME:
+                _write_gzip_record(path, {"request_id": "late"})
+                os.utime(path, (1990, 1990))
+            yield
+
+    monkeypatch.setattr(
+        conversation_archive, "_recover_published_gzip", lambda *args, **kwargs: pytest.fail("recovered too early")
+    )
+    monkeypatch.setattr(conversation_archive, "_archive_file_lock", refreshed_lock)
+    sealed, delay = conversation_archive._seal_pass(tmp_path, active_stem="2026-04-30T13", quiet_seconds=300)
+    assert (sealed, delay) == (0, 290.0)
+    assert path.exists()
+    assert not conversation_archive._zstd_path(path).exists()
+
+
+def test_disabled_archive_skips_queued_retry_and_allows_later_rollover(monkeypatch, tmp_path):
+    active = tmp_path / "2026-04-30T13.jsonl.gz"
+    (tmp_path / conversation_archive._SEAL_OPT_IN_NAME).touch()
+    enabled = True
+    callbacks = []
+    passes = []
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: enabled)
+
+    class Deferred:
+        def __init__(self, *args, target=None, **kwargs):
+            self.target = target if target is not None else args[1]
+
+        def start(self):
+            callbacks.append(self.target)
+
+    monkeypatch.setattr(conversation_archive.threading, "Timer", Deferred)
+    monkeypatch.setattr(conversation_archive.threading, "Thread", Deferred)
+    monkeypatch.setattr(conversation_archive, "_seal_pass", lambda *args, **kwargs: (passes.append(True) or 0, None))
+    conversation_archive._arm_seal_retry(active, 1)
+    enabled = False
+    callbacks.pop(0)()
+    assert not callbacks and not passes
+    conversation_archive._arm_seal_retry(active, 1)
+    assert not callbacks
+    enabled = True
+    conversation_archive._schedule_seal_of_closed_hours(active)
+    callbacks.pop(0)()
+    assert passes == [True]
+    conversation_archive._SEALED_UP_TO.pop(tmp_path, None)
+
+
+def test_disabled_archive_blocks_publication_but_manual_sealing_works(monkeypatch, tmp_path):
+    path = tmp_path / "2026-04-30T12.jsonl.gz"
+    _write_gzip_record(path, {"request_id": "first"})
+    (tmp_path / conversation_archive._SEAL_OPT_IN_NAME).touch()
+    enabled = True
+    monkeypatch.setattr(conversation_archive, "archive_enabled", lambda: enabled)
+    original_digest = conversation_archive._zstd_content_digest
+
+    def disable_before_publish(partial):
+        nonlocal enabled
+        result = original_digest(partial)
+        enabled = False
+        return result
+
+    monkeypatch.setattr(conversation_archive, "_zstd_content_digest", disable_before_publish)
+    assert conversation_archive._seal_pass(
+        tmp_path, active_stem="2026-04-30T13", quiet_seconds=0, require_opt_in=True
+    ) == (0, None)
+    assert path.exists()
+    assert not conversation_archive._zstd_path(path).exists()
+    assert conversation_archive.seal_gzip_archive(path)
+    assert not path.exists()
+    assert conversation_archive._zstd_path(path).exists()

@@ -6,17 +6,24 @@ import contextlib
 import json
 import logging
 import time
+import traceback
+from collections.abc import AsyncGenerator, Callable
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
+import aiohttp
 import pytest
+from aiohttp import ClientSession, web
+from aiohttp.client_reqrep import ConnectionKey
+from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from fastapi.responses import JSONResponse
 
 import app.modules.oauth.service as oauth_module
 from app.core.auth import generate_unique_account_id
+from app.core.clients import oauth as oauth_client_module
 from app.core.clients.oauth import DeviceCode, OAuthError, OAuthTokens
 from app.core.crypto import TokenEncryptor
 from app.core.upstream_proxy import UpstreamProxyRouteError
@@ -43,6 +50,9 @@ def _oauth_flow_schema(db_setup):
     del db_setup
 
 
+_injected_oauth_stores: list[oauth_module.OAuthStateStore] = []
+
+
 async def _drain_global_oauth_store() -> None:
     """Reset the module-global OAuth store AND await its tasks to completion.
 
@@ -66,6 +76,9 @@ async def _drain_global_oauth_store() -> None:
         if stop_task is not None and not stop_task.done():
             tasks.append(stop_task)
     await store.reset()
+    for injected_store in _injected_oauth_stores:
+        await injected_store.reset()
+    _injected_oauth_stores.clear()
     for task in tasks:
         task.cancel()
         with contextlib.suppress(Exception, asyncio.CancelledError):
@@ -172,7 +185,7 @@ async def test_manual_callback_service_sanitizes_unexpected_exception(monkeypatc
             )
         )
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     async def fake_exchange_authorization_code(**_kwargs):
@@ -1135,6 +1148,130 @@ async def test_only_expired_pending_browser_flow_no_longer_keeps_callback_server
         assert oauth_module._OAUTH_STORE.state.status == "idle"
 
 
+async def _wait_for_browser_flow_removal(store: oauth_module.OAuthStateStore, flow_id: str) -> None:
+    async with asyncio.timeout(5):
+        while flow_id in store._flows:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_abandoned_browser_flow_expiry_releases_callback_port_without_followup_request(
+    monkeypatch, unused_tcp_port, async_client
+):
+    monkeypatch.setattr(oauth_module, "OAUTH_CALLBACK_PORT", unused_tcp_port)
+    monkeypatch.setattr(oauth_module, "_PENDING_BROWSER_OAUTH_FLOW_TTL_SECONDS", 0.25)
+    # Keep the flow pending until the listener is observed, even on a slow runner.
+    now = time.time()
+    monkeypatch.setattr(oauth_module, "time", SimpleNamespace(time=lambda: now))
+    stopped = asyncio.Event()
+    original_stop = oauth_module.OAuthCallbackServer.stop
+
+    async def observe_stop(server):
+        await original_stop(server)
+        stopped.set()
+
+    monkeypatch.setattr(oauth_module.OAuthCallbackServer, "stop", observe_stop)
+    response = await async_client.post("/api/oauth/start", json={"forceMethod": "browser"})
+    assert response.status_code == 200
+    flow_id = response.json()["flowId"]
+    _, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    writer.close()
+    await writer.wait_closed()
+
+    now += oauth_module._PENDING_BROWSER_OAUTH_FLOW_TTL_SECONDS
+    # Only the deadline can trigger cleanup: no status, callback, or new start.
+    await asyncio.wait_for(stopped.wait(), timeout=5)
+    store = oauth_module._OAUTH_STORE
+    assert flow_id not in store._flows
+    assert store._state_token_index == {}
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+
+    # A fresh listener can immediately acquire the released port.
+    async def handler(_request):
+        return web.Response(text="ok")
+
+    replacement = oauth_module.OAuthCallbackServer(handler, port=unused_tcp_port)
+    try:
+        await replacement.start()
+    finally:
+        await replacement.stop()
+
+
+@pytest.mark.asyncio
+async def test_overlapping_browser_flows_keep_listener_until_final_expiry(monkeypatch, unused_tcp_port, async_client):
+    monkeypatch.setattr(oauth_module, "OAUTH_CALLBACK_PORT", unused_tcp_port)
+    monkeypatch.setattr(oauth_module, "_PENDING_BROWSER_OAUTH_FLOW_TTL_SECONDS", 0.25)
+    first = await async_client.post("/api/oauth/start", json={"forceMethod": "browser"})
+    assert first.status_code == 200
+    monkeypatch.setattr(oauth_module, "_PENDING_BROWSER_OAUTH_FLOW_TTL_SECONDS", 1)
+    second = await async_client.post("/api/oauth/start", json={"forceMethod": "browser"})
+    assert second.status_code == 200
+    store = oauth_module._OAUTH_STORE
+    await _wait_for_browser_flow_removal(store, first.json()["flowId"])
+    assert second.json()["flowId"] in store._flows
+    _, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+    writer.close()
+    await writer.wait_closed()
+
+    await _wait_for_browser_flow_removal(store, second.json()["flowId"])
+    async with asyncio.timeout(5):
+        while store._callback_server is not None:
+            await asyncio.sleep(0.01)
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", unused_tcp_port)
+
+
+@pytest.mark.asyncio
+async def test_hydrated_browser_flow_rearms_earlier_deadline_and_reset_drains_task(monkeypatch):
+    monkeypatch.setattr(oauth_module.OAuthCallbackServer, "start", AsyncMock())
+    source = _make_replica_service(oauth_module.OAuthStateStore())
+    replica = _make_replica_service(oauth_module.OAuthStateStore())
+    later = await replica._start_browser_flow()
+    monkeypatch.setattr(oauth_module, "_PENDING_BROWSER_OAUTH_FLOW_TTL_SECONDS", 0.25)
+    earlier = await source._start_browser_flow()
+    assert earlier.flow_id is not None
+    assert (await replica.oauth_status(earlier.flow_id)).status == "pending"
+
+    await _wait_for_browser_flow_removal(replica._store, earlier.flow_id)
+    assert later.flow_id in replica._store._flows
+    task = replica._store._browser_flow_expiry_task
+    assert task is not None and not task.done()
+    await replica._store.reset()
+    assert task.done()
+    assert replica._store._browser_flow_expiry_task is None
+
+
+@pytest.mark.asyncio
+async def test_callback_access_log_omits_code_and_state(caplog, unused_tcp_port):
+    code_secret = "CALLBACK_CODE_SECRET"
+    state_secret = "CALLBACK_STATE_SECRET"
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        assert request.query["code"] == code_secret
+        assert request.query["state"] == state_secret
+        return web.Response(text="callback accepted")
+
+    caplog.set_level(logging.INFO, logger="aiohttp.access")
+    server = oauth_module.OAuthCallbackServer(handler, port=unused_tcp_port)
+    await server.start()
+    try:
+        async with ClientSession() as client:
+            async with client.get(
+                f"http://127.0.0.1:{unused_tcp_port}/auth/callback",
+                params={"code": code_secret, "state": state_secret},
+            ) as response:
+                status = response.status
+                body = await response.text()
+    finally:
+        await server.stop()
+
+    assert status == 200
+    assert body == "callback accepted"
+    assert code_secret not in caplog.text
+    assert state_secret not in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_callback_server_remains_reserved_until_stop_completes():
     stop_started = asyncio.Event()
@@ -1741,6 +1878,8 @@ def _make_replica_service(store: "oauth_module.OAuthStateStore") -> oauth_module
 
     from contextlib import asynccontextmanager
 
+    _injected_oauth_stores.append(store)
+
     @asynccontextmanager
     async def _repo_factory():
         async with SessionLocal() as session:
@@ -1782,7 +1921,7 @@ async def test_browser_oauth_flow_completes_on_replica_that_did_not_start_it(mon
             id_token=_encode_jwt(payload),
         )
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module.OAuthCallbackServer, "start", fake_callback_server_start)
@@ -2137,7 +2276,7 @@ async def test_superseded_device_poller_does_not_persist_account(monkeypatch):
             ),
         )
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module, "request_device_code", fake_device_code)
@@ -2205,7 +2344,7 @@ async def test_concurrent_device_starts_leave_exactly_one_current_flow(monkeypat
     async def fake_exchange_device_token(**_):
         await asyncio.Event().wait()
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module, "request_device_code", fake_device_code)
@@ -2310,7 +2449,7 @@ async def test_entry_points_honor_durable_terminal_over_local_pending(monkeypatc
     async def fake_callback_server_start(self) -> None:
         return None
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     exchange_calls: list[str | None] = []
@@ -2406,7 +2545,7 @@ async def test_browser_callback_replay_on_origin_does_not_reexchange_consumed_co
     async def fake_callback_server_start(self) -> None:
         return None
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     exchange_calls: list[str | None] = []
@@ -2466,7 +2605,7 @@ async def test_overlapping_same_replica_device_starts_later_start_wins_slot_and_
     async def fake_exchange_device_token(**_):
         await asyncio.Event().wait()  # never completes; keep pollers pending
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module, "request_device_code", fake_device_code)
@@ -2533,7 +2672,7 @@ async def test_loser_device_poller_writes_no_terminal_during_winner_persist(monk
     later success is the durable outcome.
     """
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module, "_oauth_route", fake_oauth_route)
@@ -2602,7 +2741,7 @@ async def test_non_originating_complete_reports_durable_status_without_second_po
     async def fake_exchange_device_token(**_):
         await asyncio.Event().wait()
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     monkeypatch.setattr(oauth_module, "request_device_code", fake_device_code)
@@ -2661,7 +2800,7 @@ async def test_loser_browser_callback_honors_durable_success_not_error(monkeypat
     async def fake_callback_server_start(self) -> None:
         return None
 
-    async def fake_oauth_route():
+    async def fake_oauth_route(*, account_id=None):
         return None
 
     async def fake_exchange_authorization_code(**_kwargs):
@@ -2704,3 +2843,337 @@ async def test_loser_browser_callback_honors_durable_success_not_error(monkeypat
     async with SessionLocal() as session:
         record = await OAuthFlowRepository(session, TokenEncryptor()).get_by_flow_id(start.flow_id)
     assert record is not None and record.status == "success"
+
+
+# ---------------------------------------------------------------------------
+# Outbound transport failures (issue #2601)
+#
+# Both account-add flows call the auth server through the OAuth client's own
+# direct-egress POST. An unreachable host, refused connection, failing proxy
+# egress, or timeout used to escape as a bare ``aiohttp.ClientError``: the
+# dashboard ``/start`` endpoint answered 500 and the loopback callback server
+# answered aiohttp's default error page while the flow stayed ``pending``
+# forever. These tests patch ONLY that outbound boundary, so the real client
+# functions, error mapping, and route handlers run as shipped.
+# ---------------------------------------------------------------------------
+
+
+def _oauth_transport_failure() -> aiohttp.ClientConnectorError:
+    """The failure aiohttp raises when the auth host cannot be reached."""
+
+    key = ConnectionKey(
+        host="auth.openai.com", port=443, is_ssl=True, ssl=True, proxy=None, proxy_auth=None, proxy_headers_hash=None
+    )
+    return aiohttp.ClientConnectorError(key, OSError("Connection refused"))
+
+
+class _RaisingOAuthPost:
+    """Stand-in for ``ClientSession.post`` when the transport cannot connect.
+
+    aiohttp performs the connection when the request context is entered, so the
+    failure is raised there rather than by ``post()`` itself.
+    """
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    async def __aenter__(self) -> Any:
+        raise self._exc
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        return None
+
+
+class _UnreadableBodyOAuthPost:
+    """Response whose headers arrived but whose body read fails mid-stream."""
+
+    status = 200
+
+    async def __aenter__(self) -> "_UnreadableBodyOAuthPost":
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        return None
+
+    async def json(self, **_kwargs: Any) -> dict[str, Any]:
+        raise aiohttp.ClientPayloadError("Response payload is not completed")
+
+    async def text(self, **_kwargs: Any) -> str:
+        raise aiohttp.ClientPayloadError("Response payload is not completed")
+
+
+class _JsonOAuthPost:
+    """Minimal successful response object: enough for ``_safe_json`` callers."""
+
+    def __init__(self, payload: dict[str, Any], status: int = 200) -> None:
+        self.status = status
+        self._payload = payload
+
+    async def __aenter__(self) -> "_JsonOAuthPost":
+        return self
+
+    async def __aexit__(self, *_exc_info: object) -> None:
+        return None
+
+    async def json(self, **_kwargs: Any) -> dict[str, Any]:
+        return self._payload
+
+
+def _install_oauth_http_boundary(monkeypatch, respond: Callable[[str], Any]) -> None:
+    """Replace only the OAuth client's leased outbound session.
+
+    ``respond(url)`` returns what that request's context manager should be; no
+    real socket is opened and no real token ever exists in these tests.
+    """
+
+    class _BoundarySession:
+        def post(self, url: str, **_kwargs: Any) -> Any:
+            return respond(url)
+
+    @contextlib.asynccontextmanager
+    async def _lease(_session: Any = None) -> AsyncGenerator[_BoundarySession]:
+        yield _BoundarySession()
+
+    monkeypatch.setattr(oauth_client_module, "lease_http_session", _lease)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("make_post", "exception_name"),
+    [
+        pytest.param(lambda: _RaisingOAuthPost(_oauth_transport_failure()), "ClientConnectorError", id="connect"),
+        pytest.param(lambda: _RaisingOAuthPost(asyncio.TimeoutError()), "TimeoutError", id="timeout"),
+        pytest.param(
+            lambda: _RaisingOAuthPost(
+                aiohttp.ClientProxyConnectionError(_oauth_transport_failure().args[0], OSError())
+            ),
+            "ClientProxyConnectionError",
+            id="proxy",
+        ),
+        pytest.param(
+            lambda: _RaisingOAuthPost(
+                aiohttp.ClientConnectorSSLError(
+                    _oauth_transport_failure().args[0], OSError("certificate verify failed")
+                )
+            ),
+            "ClientConnectorSSLError",
+            id="tls",
+        ),
+        pytest.param(_UnreadableBodyOAuthPost, "ClientPayloadError", id="body-read"),
+        # SOCKS egress goes through aiohttp-socks, whose errors are not aiohttp.ClientError or TimeoutError.
+        pytest.param(
+            lambda: _RaisingOAuthPost(ProxyConnectionError("Could not connect to proxy proxy.invalid:1080")),
+            "ProxyConnectionError",
+            id="socks-connect",
+        ),
+        pytest.param(
+            lambda: _RaisingOAuthPost(ProxyError("Authentication failed", 1)),
+            "ProxyError",
+            id="socks-negotiation",
+        ),
+        pytest.param(
+            lambda: _RaisingOAuthPost(ProxyTimeoutError("Proxy handshake timed out")),
+            "ProxyTimeoutError",
+            id="socks-timeout",
+        ),
+    ],
+)
+async def test_browser_callback_transport_failure_finalizes_error_page(monkeypatch, caplog, make_post, exception_name):
+    """A browser callback whose token exchange cannot reach the auth server must
+    render the callback error page (not aiohttp's 500 page), finalize the flow as
+    ``error`` so ``/api/oauth/status`` stops the dashboard polling, and leak
+    neither the authorization code nor the state token into the page or logs.
+    """
+
+    from aiohttp.test_utils import make_mocked_request
+
+    caplog.set_level(logging.WARNING)
+
+    async def fake_callback_server_start(self) -> None:
+        return None
+
+    async def fake_oauth_route(*, account_id=None):
+        return None
+
+    monkeypatch.setattr(oauth_module.OAuthCallbackServer, "start", fake_callback_server_start)
+    monkeypatch.setattr(oauth_module, "_oauth_route", fake_oauth_route)
+    _install_oauth_http_boundary(monkeypatch, lambda _url: make_post())
+
+    replica = _make_replica_service(oauth_module.OAuthStateStore())
+    start = await replica.start_oauth(oauth_module.OauthStartRequest(force_method="browser"))
+    assert start.flow_id is not None
+    state_token = _oauth_state_token(start.authorization_url or "")
+    code = "transport-failure-code"
+
+    request = make_mocked_request("GET", f"/auth/callback?code={code}&state={state_token}")
+    response = await replica._handle_callback(request)
+
+    assert response.status == 200
+    assert response.text is not None
+    assert "Login failed" in response.text
+    assert oauth_client_module.OAUTH_TRANSPORT_ERROR_MESSAGE in response.text
+
+    # The flow is terminal, so the callback server and dashboard polling stop.
+    status = await replica.oauth_status(start.flow_id)
+    assert status.status == "error"
+    assert status.error_message == oauth_client_module.OAUTH_TRANSPORT_ERROR_MESSAGE
+
+    assert code not in response.text
+    assert state_token not in response.text
+    assert code not in caplog.text
+    assert state_token not in caplog.text
+    # The class name is logged; the aiohttp message (which embeds the URL) is not.
+    assert exception_name in caplog.text
+    assert "invalid_response" not in caplog.text
+
+    async with SessionLocal() as session:
+        record = await OAuthFlowRepository(session, TokenEncryptor()).get_by_flow_id(start.flow_id)
+    assert record is not None and record.status == "error"
+    assert record.error_message == oauth_client_module.OAUTH_TRANSPORT_ERROR_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_browser_callback_transport_failure_does_not_leak_secrets(monkeypatch, caplog):
+    """The aiohttp exception text can embed the request URL and proxy credentials.
+    None of it, nor the code, state, or PKCE verifier, may reach the callback page,
+    the dashboard status envelope, the stored flow error, or the logs.
+    """
+
+    from aiohttp.test_utils import make_mocked_request
+
+    caplog.set_level(logging.INFO)
+
+    verifier = "synthetic-pkce-verifier-not-real"
+    # Synthetic credential markers, kept out of ``user:password@host`` URI form
+    # so secret scanners do not flag the fixture.
+    proxy_user = "synthetic-proxy-user-marker"
+    proxy_secret = "synthetic-proxy-secret-marker"
+    proxy_host = "proxy.invalid:3128"
+    request_url = "https://auth.invalid/oauth/token"
+    code = "synthetic-auth-code"
+
+    async def fake_callback_server_start(self) -> None:
+        return None
+
+    async def fake_oauth_route(*, account_id=None):
+        return None
+
+    monkeypatch.setattr(oauth_module.OAuthCallbackServer, "start", fake_callback_server_start)
+    monkeypatch.setattr(oauth_module, "_oauth_route", fake_oauth_route)
+    monkeypatch.setattr(oauth_module, "generate_pkce_pair", lambda: (verifier, "synthetic-challenge"))
+    _install_oauth_http_boundary(
+        monkeypatch,
+        lambda _url: _RaisingOAuthPost(
+            aiohttp.ClientError(
+                f"Cannot connect to host {request_url} via proxy {proxy_host} as {proxy_user} with {proxy_secret}"
+            )
+        ),
+    )
+
+    replica = _make_replica_service(oauth_module.OAuthStateStore())
+    start = await replica.start_oauth(oauth_module.OauthStartRequest(force_method="browser"))
+    assert start.flow_id is not None
+    state_token = _oauth_state_token(start.authorization_url or "")
+
+    request = make_mocked_request("GET", f"/auth/callback?code={code}&state={state_token}")
+    response = await replica._handle_callback(request)
+    status = await replica.oauth_status(start.flow_id)
+    async with SessionLocal() as session:
+        record = await OAuthFlowRepository(session, TokenEncryptor()).get_by_flow_id(start.flow_id)
+    assert record is not None and record.status == "error"
+    assert status.status == "error"
+
+    surfaces = [
+        response.text or "",
+        status.model_dump_json(),
+        record.error_message or "",
+        caplog.text,
+    ]
+    # A caller that logs the raised error with its traceback must not print the
+    # transport message either, so the OAuth error does not chain it.
+    with pytest.raises(OAuthError) as raised:
+        await oauth_client_module.exchange_authorization_code(
+            code=code, code_verifier=verifier, allow_direct_egress=True
+        )
+    surfaces.append("".join(traceback.format_exception(raised.value)))
+
+    for secret in (code, state_token, verifier, proxy_user, proxy_secret, proxy_host, request_url):
+        for surface in surfaces:
+            assert secret not in surface
+
+
+@pytest.mark.asyncio
+async def test_oauth_start_device_transport_failure_returns_dashboard_error(async_client, monkeypatch):
+    """``POST /api/oauth/start`` with ``forceMethod=device`` must answer with the
+    repo's dashboard error envelope when the device-code request cannot reach the
+    auth server, not the generic 500 handler.
+    """
+
+    async def fake_oauth_route(*, account_id=None):
+        return None
+
+    monkeypatch.setattr(oauth_module, "_oauth_route", fake_oauth_route)
+    _install_oauth_http_boundary(monkeypatch, lambda _url: _RaisingOAuthPost(_oauth_transport_failure()))
+
+    response = await async_client.post("/api/oauth/start", json={"forceMethod": "device"})
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "error": {
+            "code": oauth_client_module.OAUTH_TRANSPORT_ERROR_CODE,
+            "message": oauth_client_module.OAUTH_TRANSPORT_ERROR_MESSAGE,
+        }
+    }
+
+    status = await async_client.get("/api/oauth/status")
+    assert status.json() == {"status": "error", "errorMessage": oauth_client_module.OAUTH_TRANSPORT_ERROR_MESSAGE}
+
+
+@pytest.mark.asyncio
+async def test_device_poll_transport_failure_finalizes_error_status(async_client, monkeypatch, caplog):
+    """The device-token poll has the same gap: a transport failure during polling
+    must finalize the flow as ``error`` instead of killing the poll task and
+    leaving the dashboard polling a flow that can never complete.
+    """
+
+    caplog.set_level(logging.WARNING)
+
+    async def fake_oauth_route(*, account_id=None):
+        return None
+
+    def respond(url: str) -> Any:
+        # The device-code request succeeds; the token poll that follows cannot
+        # reach the auth server.
+        if url.endswith("/api/accounts/deviceauth/usercode"):
+            return _JsonOAuthPost(
+                {
+                    "device_auth_id": "dev-transport",
+                    "user_code": "TRANSPORT-CODE",
+                    "interval": 1,
+                    "expires_in": 30,
+                }
+            )
+        return _RaisingOAuthPost(_oauth_transport_failure())
+
+    monkeypatch.setattr(oauth_module, "_oauth_route", fake_oauth_route)
+    _install_oauth_http_boundary(monkeypatch, respond)
+
+    start = await async_client.post("/api/oauth/start", json={"forceMethod": "device"})
+    assert start.status_code == 200
+    assert start.json()["userCode"] == "TRANSPORT-CODE"
+    flow_id = start.json()["flowId"]
+
+    payload = start.json()
+    deadline = time.monotonic() + 10
+    while True:
+        status = await async_client.get("/api/oauth/status", params={"flowId": flow_id})
+        payload = status.json()
+        if payload["status"] == "error" or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.05)
+
+    assert payload == {
+        "status": "error",
+        "errorMessage": oauth_client_module.OAUTH_TRANSPORT_ERROR_MESSAGE,
+    }
+    assert "ClientConnectorError" in caplog.text

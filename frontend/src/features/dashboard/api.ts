@@ -6,15 +6,18 @@ import {
   DEFAULT_OVERVIEW_TIMEFRAME,
   DashboardOverviewSchema,
   DashboardProjectionsSchema,
+  RequestActivityResponseSchema,
   RequestLogFilterOptionsSchema,
   RequestLogsResponseSchema,
   type ConversationTimeframe,
   type OverviewTimeframe,
+  type RequestLogTimeframe,
 } from "@/features/dashboard/schemas";
 
 const DASHBOARD_PATH = "/api/dashboard";
 const REQUEST_LOGS_PATH = "/api/request-logs";
 const CONVERSATIONS_PATH = "/api/conversations";
+const REQUEST_ACTIVITY_PATH = `${DASHBOARD_PATH}/request-activity`;
 
 export type RequestLogsListFilters = {
   limit?: number;
@@ -24,12 +27,14 @@ export type RequestLogsListFilters = {
   apiKeyIds?: string[];
   statuses?: string[];
   modelOptions?: string[];
+  timeframe?: Exclude<RequestLogTimeframe, "all">;
   since?: string;
   until?: string;
   conversationId?: string;
 };
 
 export type RequestLogFacetFilters = {
+  timeframe?: Exclude<RequestLogTimeframe, "all">;
   since?: string;
   until?: string;
   accountIds?: string[];
@@ -39,6 +44,10 @@ export type RequestLogFacetFilters = {
 
 export type DashboardOverviewParams = {
   timeframe?: OverviewTimeframe;
+};
+
+export type DashboardRequestActivityParams = {
+  timezone?: string;
 };
 
 function appendMany(params: URLSearchParams, key: string, values?: string[]): void {
@@ -62,6 +71,15 @@ export function getDashboardProjections() {
   return get(`${DASHBOARD_PATH}/projections`, DashboardProjectionsSchema);
 }
 
+export function getDashboardRequestActivity(params: DashboardRequestActivityParams = {}) {
+  const query = new URLSearchParams();
+  if (params.timezone) {
+    query.set("timezone", params.timezone);
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  return get(`${REQUEST_ACTIVITY_PATH}${suffix}`, RequestActivityResponseSchema);
+}
+
 export function getRequestLogs(params: RequestLogsListFilters = {}) {
   const query = new URLSearchParams();
   if (typeof params.limit === "number") {
@@ -80,6 +98,9 @@ export function getRequestLogs(params: RequestLogsListFilters = {}) {
   if (params.conversationId) {
     query.set("conversation_id", params.conversationId);
   }
+  if (params.timeframe) {
+    query.set("timeframe", params.timeframe);
+  }
   if (params.since) {
     query.set("since", params.since);
   }
@@ -92,6 +113,9 @@ export function getRequestLogs(params: RequestLogsListFilters = {}) {
 
 export function getRequestLogOptions(params: RequestLogFacetFilters = {}) {
   const query = new URLSearchParams();
+  if (params.timeframe) {
+    query.set("timeframe", params.timeframe);
+  }
   if (params.since) {
     query.set("since", params.since);
   }

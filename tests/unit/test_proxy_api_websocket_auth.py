@@ -17,6 +17,7 @@ import app.core.request_locality as request_locality
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.request_policy as proxy_request_policy
 from app.core.clients.proxy import ProxyResponseError
+from app.core.config.settings import get_settings
 from app.core.errors import openai_error
 from app.core.exceptions import ProxyAuthError
 from app.core.middleware.trusted_proxy_headers import TrustedProxyHeadersMiddleware
@@ -294,6 +295,7 @@ async def test_websocket_auth_uses_raw_peer_and_identity_consensus(
     denied: bool,
 ) -> None:
     monkeypatch.setenv("FORWARDED_ALLOW_IPS", forwarded_allow_ips)
+    get_settings.cache_clear()
     _configure_disabled_proxy_auth(
         monkeypatch,
         trusted_proxy_cidr=trusted_proxy_cidr,
@@ -320,37 +322,58 @@ async def test_websocket_auth_uses_raw_peer_and_identity_consensus(
     assert json.loads(cast(bytes, response.body))["error"]["code"] == "invalid_api_key"
 
 
+@pytest.mark.parametrize("authorization", [None, "Bearer native-token", "Bearer sk-clb-fixture"])
 @pytest.mark.asyncio
-async def test_validate_internal_bridge_api_key_allows_auth_disabled_remote_request(monkeypatch):
-    async def fake_settings():
-        return SimpleNamespace(api_key_auth_enabled=False)
+async def test_websocket_auth_applies_optional_proxy_key(monkeypatch, authorization):
+    _configure_disabled_proxy_auth(monkeypatch, trusted_proxy_cidr="127.0.0.1/32", socket_allowlist_cidr="127.0.0.1/32")
+    key = SimpleNamespace(assigned_account_ids=["fixture-account"])
+    validate = AsyncMock(return_value=key)
+    monkeypatch.setattr(auth_dependencies, "_validate_api_key_token", validate)
+    headers = [(b"host", b"localhost")]
+    if authorization is not None:
+        headers.append((b"authorization", authorization.encode()))
 
+    api_key, response = await _validate_proxy_websocket_through_projection(raw_host="127.0.0.1", headers=headers)
+
+    assert response is None
+    if authorization == "Bearer sk-clb-fixture":
+        assert api_key is key
+        validate.assert_awaited_once_with("sk-clb-fixture")
+    else:
+        assert api_key is None
+        validate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("authorization", [None, "Bearer sk-clb-fixture"])
+@pytest.mark.asyncio
+async def test_validate_internal_bridge_api_key_revalidates_optional_proxy_key(monkeypatch, authorization):
+    _configure_disabled_proxy_auth(monkeypatch, trusted_proxy_cidr="127.0.0.1/32", socket_allowlist_cidr="")
+    key = SimpleNamespace(assigned_account_ids=["fixture-account"])
+    validate = AsyncMock(return_value=key)
+    monkeypatch.setattr(auth_dependencies, "_validate_api_key_token", validate)
     request = Request(
         {
             "type": "http",
             "method": "POST",
             "path": "/internal/bridge/responses",
-            "headers": [],
+            "headers": [(b"authorization", authorization.encode())] if authorization else [],
             "client": ("10.0.0.12", 12345),
         }
     )
 
-    async def pass_auth(authorization: str | None, *, request: Request | None = None):
-        assert authorization is None
-        assert request is not None
-        return None
-
-    monkeypatch.setattr(proxy_api_module, "get_settings_cache", lambda: SimpleNamespace(get=fake_settings))
-    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", pass_auth)
-
     api_key, response = await proxy_api_module._validate_internal_bridge_api_key(request)
 
-    assert api_key is None
     assert response is None
+    if authorization:
+        assert api_key is key
+        validate.assert_awaited_once_with("sk-clb-fixture")
+    else:
+        assert api_key is None
+        validate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_validate_internal_bridge_api_key_preserves_local_request_exemption(monkeypatch):
+async def test_validate_internal_bridge_api_key_requires_key_when_global_auth_enabled(monkeypatch):
     async def fake_settings():
         return SimpleNamespace(api_key_auth_enabled=True)
 
@@ -364,18 +387,13 @@ async def test_validate_internal_bridge_api_key_preserves_local_request_exemptio
         }
     )
 
-    async def pass_auth(authorization: str | None, *, request: Request | None = None):
-        assert authorization is None
-        assert request is not None
-        return None
-
-    monkeypatch.setattr(proxy_api_module, "get_settings_cache", lambda: SimpleNamespace(get=fake_settings))
-    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", pass_auth)
+    monkeypatch.setattr(auth_dependencies, "get_settings_cache", lambda: SimpleNamespace(get=fake_settings))
 
     api_key, response = await proxy_api_module._validate_internal_bridge_api_key(request)
 
     assert api_key is None
-    assert response is None
+    assert response is not None
+    assert response.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -538,6 +556,84 @@ async def test_stream_responses_preserves_forwarded_effective_service_tier(monke
 
 
 @pytest.mark.asyncio
+async def test_stream_responses_prohibits_forwarded_priority_service_tier_once(monkeypatch):
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/internal/bridge/responses",
+            "headers": [],
+            "client": ("10.0.0.12", 12345),
+        }
+    )
+    payload = ResponsesRequest(
+        model="gpt-5.6-sol",
+        instructions="hi",
+        input="hi",
+        service_tier="priority",
+    )
+    observed: dict[str, object] = {}
+    enforcement_prohibit_values: list[bool] = []
+
+    original_apply_api_key_enforcement = proxy_api_module.apply_api_key_enforcement
+
+    def capture_apply_api_key_enforcement(*args, prohibit_fast_mode=False, **kwargs):
+        enforcement_prohibit_values.append(prohibit_fast_mode)
+        return original_apply_api_key_enforcement(
+            *args,
+            prohibit_fast_mode=prohibit_fast_mode,
+            **kwargs,
+        )
+
+    async def fake_rate_limit_headers():
+        return {}
+
+    def fake_stream_http_responses(forwarded_payload, _headers, **_kwargs):
+        observed.update(forwarded_payload.to_payload())
+
+        async def body():
+            yield (
+                'data: {"type":"response.completed","response":'
+                '{"id":"resp_1","object":"response","status":"completed","output":[]}}\n\n'
+            )
+
+        return body()
+
+    monkeypatch.setattr(
+        proxy_api_module.proxy_service_module,
+        "get_settings",
+        lambda: SimpleNamespace(http_responses_session_bridge_enabled=True),
+    )
+    monkeypatch.setattr(proxy_api_module, "apply_api_key_enforcement", capture_apply_api_key_enforcement)
+    context = cast(
+        proxy_api_module.ProxyContext,
+        SimpleNamespace(
+            service=SimpleNamespace(
+                rate_limit_headers=fake_rate_limit_headers,
+                stream_http_responses=fake_stream_http_responses,
+            )
+        ),
+    )
+
+    response = await proxy_api_module._stream_responses(
+        request,
+        payload,
+        context,
+        None,
+        prefer_http_bridge=True,
+        skip_limit_enforcement=True,
+        include_rate_limit_headers=False,
+        forwarded_request=True,
+        prohibit_fast_mode=True,
+    )
+
+    assert response.status_code == 200
+    assert "service_tier" not in observed
+    assert payload.service_tier is None
+    assert enforcement_prohibit_values == [False]
+
+
+@pytest.mark.asyncio
 async def test_stream_responses_does_not_release_forwarded_reservation_on_internal_bridge_error(monkeypatch):
     request = Request(
         {
@@ -629,35 +725,6 @@ def test_public_previous_response_not_found_error_is_masked_to_stream_incomplete
     assert error["type"] == "server_error"
     assert error["message"] == "Upstream websocket closed before response.completed"
     assert "resp_missing" not in masked.model_dump_json()
-
-
-def test_public_previous_response_not_found_can_enable_client_full_history_recovery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    envelope = proxy_api_module.OpenAIErrorEnvelopeModel(
-        error=proxy_api_module.OpenAIError(
-            message="Previous response with id 'resp_missing' not found.",
-            type="invalid_request_error",
-            code="previous_response_not_found",
-            param="previous_response_id",
-        )
-    )
-    monkeypatch.setattr(
-        proxy_api_module,
-        "get_settings",
-        lambda: SimpleNamespace(
-            http_responses_session_bridge_ambiguous_continuation_recovery_mode="client_full_history_once"
-        ),
-    )
-
-    status_code, preserved = proxy_api_module._mask_previous_response_not_found_error(
-        envelope,
-        default_status=400,
-        allow_client_full_history_once=True,
-    )
-
-    assert status_code == 400
-    assert preserved == envelope
 
 
 def test_public_previous_response_invalid_request_param_is_masked_to_stream_incomplete():

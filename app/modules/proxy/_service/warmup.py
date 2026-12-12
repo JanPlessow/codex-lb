@@ -17,19 +17,26 @@ from app.core.auth.refresh import (
     is_transient_refresh_contention,
     refresh_contention_kind,
 )
+from app.core.balancer import reauth_reason_blocks_routing
 from app.core.clients.proxy import ProxyResponseError, UpstreamProxyRouteTrace, filter_inbound_headers
 from app.core.clients.proxy import compact_responses as core_compact_responses
+from app.core.config.dashboard_overrides import dashboard_overrides_bound, with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.exceptions import ProxyAuthError, ProxyRateLimitError
 from app.core.openai.models import CompactResponsePayload
 from app.core.openai.requests import ResponsesCompactRequest
+from app.core.resilience.toggles import bind_resilience_toggles
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.db.models import Account, AccountStatus
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._service.support import _call_with_supported_optional_kwargs, _request_log_client_fields
 from app.modules.proxy.helpers import _header_account_id, _normalize_error_code, _parse_openai_error
-from app.modules.proxy.request_policy import normalize_upstream_model_alias, validate_model_access
+from app.modules.proxy.request_policy import (
+    apply_prohibit_fast_mode,
+    normalize_upstream_model_alias,
+    validate_model_access,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +239,9 @@ class _WarmupMixin:
             )
 
         dashboard_settings = await get_settings_cache().get()
+        # C2-3 resilience toggles: bound before the per-account fan-out so every
+        # warmup submission task inherits the dashboard breaker gate.
+        bind_resilience_toggles(dashboard_settings)
         configured_model = dashboard_settings.warmup_model
         prohibit_fast_mode = dashboard_settings.prohibit_fast_mode
         effective_model = api_key.enforced_model if api_key and api_key.enforced_model else configured_model
@@ -242,13 +252,14 @@ class _WarmupMixin:
 
         async def _submit_account_warmup(account: _WarmupAccountSnapshot) -> _WarmupSubmitResult:
             async with submission_semaphore:
-                return await self._submit_warmup_request(
-                    account=account,
-                    api_key=api_key,
-                    headers=filtered_headers,
-                    warmup_model=effective_model,
-                    prohibit_fast_mode=prohibit_fast_mode,
-                )
+                with dashboard_overrides_bound(dashboard_settings):
+                    return await self._submit_warmup_request(
+                        account=account,
+                        api_key=api_key,
+                        headers=filtered_headers,
+                        warmup_model=effective_model,
+                        prohibit_fast_mode=prohibit_fast_mode,
+                    )
 
         submission_results = await asyncio.gather(*(_submit_account_warmup(account) for account in accounts_to_submit))
 
@@ -285,7 +296,12 @@ class _WarmupMixin:
         *,
         api_key: ApiKeyData | None,
     ) -> list[_WarmupAccountSnapshot]:
-        active_accounts = [account for account in accounts if account.status == AccountStatus.ACTIVE]
+        active_accounts = [
+            account
+            for account in accounts
+            if account.status in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
+            and not reauth_reason_blocks_routing(account.deactivation_reason)
+        ]
         if api_key is None or not api_key.account_assignment_scope_enabled:
             return active_accounts
         assigned_ids = {account_id for account_id in api_key.assigned_account_ids if account_id}
@@ -314,6 +330,7 @@ class _WarmupMixin:
         input_tokens: int | None = None
         output_tokens: int | None = None
         cached_input_tokens: int | None = None
+        cache_write_input_tokens: int | None = None
         reasoning_tokens: int | None = None
         reservation: ApiKeyUsageReservationData | None = None
         upstream_proxy_route_mode: str | None = None
@@ -324,7 +341,7 @@ class _WarmupMixin:
         proxy = cast(_WarmupServiceProtocol, self)
 
         try:
-            refresh_timeout = max(1.0, float(get_settings().upstream_connect_timeout_seconds))
+            refresh_timeout = max(1.0, float(with_dashboard_overrides(get_settings()).upstream_connect_timeout_seconds))
             live_account = await proxy._ensure_fresh_with_budget(live_account, timeout_seconds=refresh_timeout)
             access_token = proxy._encryptor.decrypt(live_account.access_token_encrypted)
             account_header_id = _header_account_id(live_account.chatgpt_account_id)
@@ -340,7 +357,12 @@ class _WarmupMixin:
                 input="warmup",
                 store=False,
             )
-            normalize_upstream_model_alias(payload, prohibit_fast_mode=prohibit_fast_mode)
+            normalize_upstream_model_alias(payload)
+            apply_prohibit_fast_mode(
+                payload,
+                prohibit_fast_mode=prohibit_fast_mode,
+                request_id=request_id,
+            )
             response = await _call_with_supported_optional_kwargs(
                 _service_core_compact_responses(),
                 payload,
@@ -367,6 +389,9 @@ class _WarmupMixin:
             output_tokens = usage.output_tokens if usage else None
             cached_input_tokens = (
                 usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else None
+            )
+            cache_write_input_tokens = (
+                usage.input_tokens_details.cache_write_tokens if usage and usage.input_tokens_details else None
             )
             reasoning_tokens = (
                 usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None
@@ -441,6 +466,7 @@ class _WarmupMixin:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens,
+                    cache_write_input_tokens=cache_write_input_tokens,
                     reasoning_tokens=reasoning_tokens,
                     transport=_REQUEST_TRANSPORT_HTTP,
                     request_kind="warmup",

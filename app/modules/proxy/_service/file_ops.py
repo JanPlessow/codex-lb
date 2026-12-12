@@ -72,6 +72,8 @@ class _FileOpsServiceProtocol(Protocol):
         self,
         payload: ResponsesRequest | ResponsesCompactRequest,
         headers: Mapping[str, str],
+        *,
+        trim_compact_input: bool = True,
     ) -> str | None: ...
 
 
@@ -238,13 +240,15 @@ class _FileOpsMixin:
         self,
         payload: ResponsesRequest | ResponsesCompactRequest,
         headers: Mapping[str, str],
+        *,
+        trim_compact_input: bool = True,
     ) -> str | None:
         """Resolve a ``preferred_account_id`` from durable ``input_file.file_id`` pins."""
         proxy = cast(_FileOpsServiceProtocol, self)
         del headers
 
         input_value = payload.input
-        if isinstance(payload, ResponsesCompactRequest):
+        if trim_compact_input and isinstance(payload, ResponsesCompactRequest):
             input_value = payload.to_payload().get("input")
         file_ids = extract_input_file_ids(input_value)
         if not file_ids:
@@ -536,6 +540,8 @@ class _FileOpsMixin:
                         files_exc.status_code,
                         files_exc.payload,
                         failure_phase=files_exc.failure_phase,
+                        retryable_same_contract=files_exc.retryable_same_contract is True,
+                        failure_detail="transport_error" if files_exc.retryable_same_contract is not None else None,
                     ) from files_exc
                 finally:
                     if route_trace.mode is not None:

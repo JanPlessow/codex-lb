@@ -4,11 +4,12 @@ from datetime import datetime, timedelta, timezone
 
 from app.core import usage as usage_core
 from app.core.auth import DEFAULT_EMAIL, DEFAULT_PLAN, extract_id_token_claims, token_expiry_epoch_ms
-from app.core.config import settings as config_settings
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import coerce_account_plan_type
 from app.core.usage.quota import apply_usage_quota
+from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.core.usage.types import UsageTrendBucket, UsageWindowRow
+from app.core.utils.masking import mask_email
 from app.core.utils.time import from_epoch_seconds
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, UsageHistory
 from app.modules.accounts.schemas import (
@@ -22,6 +23,8 @@ from app.modules.accounts.schemas import (
     AccountUsageTrend,
     UsageTrendPoint,
 )
+from app.modules.proxy._load_balancer.quota_recovery import standard_quota_status_from_account
+from app.modules.proxy._load_balancer.types import RuntimeState
 from app.modules.rate_limit_reset_credits.store import (
     RateLimitResetCreditsSnapshot,
     RateLimitResetCreditsStore,
@@ -30,10 +33,7 @@ from app.modules.rate_limit_reset_credits.store import (
 from app.modules.usage.mappers import usage_history_to_window_row
 
 _ACCOUNT_ROUTING_POLICIES = frozenset({"burn_first", "normal", "preserve"})
-_RESET_CREDITS_INELIGIBLE_STATUSES = frozenset(
-    {AccountStatus.PAUSED, AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED}
-)
-_DEFAULT_USAGE_REFRESH_INTERVAL_SECONDS = 60
+_RESET_CREDITS_INELIGIBLE_STATUSES = frozenset({AccountStatus.PAUSED, AccountStatus.DEACTIVATED})
 
 
 def build_account_summaries(
@@ -48,6 +48,8 @@ def build_account_summaries(
     encryptor: TokenEncryptor,
     include_auth: bool = True,
     reset_credits_store: RateLimitResetCreditsStore | None = None,
+    routing_runtime: dict[str, RuntimeState] | None = None,
+    redact_identity: bool = False,
 ) -> list[AccountSummary]:
     store = reset_credits_store or get_rate_limit_reset_credits_store()
     duplicate_keys = _duplicate_detection_keys_appearing_more_than_once(accounts)
@@ -64,6 +66,8 @@ def build_account_summaries(
             include_auth=include_auth,
             is_email_duplicate=_duplicate_detection_key(account) in duplicate_keys,
             reset_credits_snapshot=_reset_credits_snapshot_for_account(account, store),
+            routing_runtime=(routing_runtime or {}).get(account.id),
+            redact_identity=redact_identity,
         )
         for account in accounts
     ]
@@ -111,15 +115,29 @@ def _account_to_summary(
     include_auth: bool = True,
     is_email_duplicate: bool = False,
     reset_credits_snapshot: RateLimitResetCreditsSnapshot | None = None,
+    routing_runtime: RuntimeState | None = None,
+    redact_identity: bool = False,
 ) -> AccountSummary:
     plan_type = coerce_account_plan_type(account.plan_type, DEFAULT_PLAN)
+    # Principals without account write access see the account, its status and
+    # quota, but not who it belongs to upstream.
+    email = mask_email(account.email) if redact_identity else account.email
     auth_status = _build_auth_status(account, encryptor) if include_auth else None
     effective_primary_usage, effective_secondary_usage = _effective_usage_windows(
         primary_usage,
         secondary_usage,
     )
 
-    if monthly_usage is not None and usage_core.capacity_for_plan(plan_type, "monthly") is None:
+    if (
+        monthly_usage is not None
+        and usage_core.select_long_window_entry(
+            account=account,
+            monthly_entry=monthly_usage,
+            secondary_entry=secondary_usage,
+            primary_entry=primary_usage,
+        )
+        is not monthly_usage
+    ):
         monthly_usage = None
     usage_refreshed_at = _latest_usage_recorded_at(primary_usage, secondary_usage, monthly_usage)
     monthly_used_percent = _normalize_used_percent(monthly_usage)
@@ -227,6 +245,7 @@ def _account_to_summary(
     effective_status = _effective_status_from_usage(
         account,
         status_seed=status_seed,
+        now=now_epoch,
         primary_usage=status_primary_usage,
         primary_used_percent=status_primary_used_percent,
         secondary_usage=effective_secondary_usage,
@@ -239,6 +258,27 @@ def _account_to_summary(
         credits_balance=credits_balance,
         allow_missing_runtime_reset_recovery=allow_missing_runtime_reset_recovery,
     )
+    if (
+        (
+            account.status == AccountStatus.RATE_LIMITED
+            and (routing_runtime is not None or (account.reset_at is not None and account.reset_at <= now_epoch))
+        )
+        or (
+            account.status == AccountStatus.ACTIVE
+            and routing_runtime is not None
+            and routing_runtime.blocked_at is not None
+        )
+    ) and effective_status != AccountStatus.QUOTA_EXCEEDED:
+        # Routing normalizes the window values but keeps the original rows
+        # as evidence when deciding whether a cooldown can clear.
+        effective_status = standard_quota_status_from_account(
+            account,
+            primary_entry=primary_usage,
+            secondary_entry=secondary_usage,
+            monthly_entry=monthly_usage,
+            runtime=routing_runtime,
+            now=now_epoch,
+        )
     # Display-only expiry for the SHORT window: a primary sample whose reset
     # elapsed is not an active window — show it as absent instead of
     # freezing the stale sample (upstream may have stopped reporting the
@@ -255,12 +295,12 @@ def _account_to_summary(
 
     return AccountSummary(
         account_id=account.id,
-        chatgpt_account_id=account.chatgpt_account_id,
-        email=account.email,
+        chatgpt_account_id=None if redact_identity else account.chatgpt_account_id,
+        email=email,
         alias=account.alias,
-        display_name=account.alias or account.email,
-        workspace_id=account.workspace_id,
-        workspace_label=account.workspace_label,
+        display_name=account.alias or email,
+        workspace_id=None if redact_identity else account.workspace_id,
+        workspace_label=None if redact_identity else account.workspace_label,
         seat_type=account.seat_type,
         plan_type=plan_type,
         status=effective_status.value,
@@ -341,6 +381,7 @@ def _effective_status_from_usage(
     account: Account,
     *,
     status_seed: AccountStatus,
+    now: float | None = None,
     primary_usage: UsageHistory | None,
     primary_used_percent: float | None,
     secondary_usage: UsageHistory | None,
@@ -353,6 +394,8 @@ def _effective_status_from_usage(
     credits_balance: float | None = None,
     allow_missing_runtime_reset_recovery: bool = False,
 ) -> AccountStatus:
+    if now is None:
+        now = datetime.now(timezone.utc).timestamp()
     long_window_usage = monthly_usage or secondary_usage
     long_window_used_percent = monthly_used_percent if monthly_usage is not None else secondary_used_percent
     if credits_has is None and credits_unlimited is None and credits_balance is None:
@@ -381,11 +424,7 @@ def _effective_status_from_usage(
             credits_balance=credits_balance,
         ):
             return status
-        if (
-            account.blocked_at is None
-            and account.reset_at is not None
-            and account.reset_at <= datetime.now(timezone.utc).timestamp()
-        ):
+        if account.blocked_at is None and account.reset_at is not None and account.reset_at <= now:
             return status
         return account.status
     return status
@@ -414,14 +453,9 @@ def _usage_entry_is_recent_enough(recorded_at: datetime | None) -> bool:
     if recorded_at is None:
         return False
     current_time = datetime.now(timezone.utc)
-    interval_seconds = max(_usage_refresh_interval_seconds() * 2, 180)
+    interval_seconds = usage_freshness_horizon_seconds()
     recorded_time = recorded_at if recorded_at.tzinfo is not None else recorded_at.replace(tzinfo=timezone.utc)
     return recorded_time >= current_time - timedelta(seconds=interval_seconds)
-
-
-def _usage_refresh_interval_seconds() -> int:
-    settings = config_settings.get_settings()
-    return int(getattr(settings, "usage_refresh_interval_seconds", _DEFAULT_USAGE_REFRESH_INTERVAL_SECONDS))
 
 
 def _display_window_expired(entry: UsageHistory | None, now_epoch: int) -> bool:

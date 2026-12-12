@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import DEFAULT_PLAN, OpenAIAuthClaims, extract_id_token_claims
 from app.core.auth.refresh import (
+    TOKEN_REFRESH_TIMEOUT_SECONDS,
     RefreshError,
     TokenRefreshResult,
     get_token_refresh_timeout_override,
@@ -25,8 +26,11 @@ from app.core.auth.refresh import (
     refresh_access_token,
     should_refresh,
 )
-from app.core.balancer import PERMANENT_FAILURE_CODES, account_status_for_permanent_failure
-from app.core.config.settings import get_settings
+from app.core.balancer import (
+    PERMANENT_FAILURE_CODES,
+    account_status_for_permanent_failure,
+    reauth_reason_blocks_routing,
+)
 from app.core.crypto import TokenEncryptor
 from app.core.plan_types import coerce_account_plan_type
 from app.core.upstream_proxy import UpstreamProxyRouteError, resolve_upstream_route
@@ -36,6 +40,8 @@ from app.db.models import Account, AccountProxyBinding, AccountStatus
 from app.db.session import get_background_session
 from app.modules.accounts.refresh_claims import RefreshClaimCoordinatorPort, get_refresh_claim_coordinator
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
+from app.modules.proxy.account_eligibility import account_access_token_expires_at
+from app.modules.proxy.work_admission import ADMISSION_WAIT_TIMEOUT_SECONDS
 
 
 class AccountsRepositoryPort(Protocol):
@@ -148,11 +154,29 @@ _CLAIM_RELEASE_RETRY_BASE_SECONDS = 0.05
 # Cross-replica refresh-claim wait/poll tuning (fixed; issue #1340 /
 # PRINCIPLES.md P2). The wait caps how long a non-claimant polls for the claim
 # winner's rotated tokens before giving up; the poll interval bounds
-# claim-table read pressure while waiting. Note the claim TTL floor
-# (``token_refresh_claim_ttl_seconds``) is derived from the admission wait and
-# refresh timeouts, not from these values.
+# claim-table read pressure while waiting.
 _TOKEN_REFRESH_CLAIM_WAIT_SECONDS = 8.0
 _TOKEN_REFRESH_CLAIM_POLL_SECONDS = 0.25
+# Cross-replica token-refresh claim TTL (account_refresh_claims table). The
+# claim is acquired BEFORE the refresh-admission wait and held through the
+# OAuth exchange, so the TTL must cover both: the admission wait ceiling plus
+# the HTTP exchange (2x for margin). A TTL sized only around the HTTP timeout
+# could expire under a healthy claimant stuck in admission, letting another
+# replica claim the same account and reuse the single-use refresh token. The
+# 30 s floor bounds how long a crashed claimant can block refresh for one
+# account.
+_TOKEN_REFRESH_CLAIM_TTL_FLOOR_SECONDS = 30.0
+# Negative cache for a failed refresh so a burst of requests for one account
+# does not re-run the same failing exchange (transport errors are exempt).
+_REFRESH_FAILURE_COOLDOWN_SECONDS = 5.0
+
+
+def _token_refresh_claim_ttl_seconds() -> float:
+    return max(
+        _TOKEN_REFRESH_CLAIM_TTL_FLOOR_SECONDS,
+        ADMISSION_WAIT_TIMEOUT_SECONDS + 2.0 * TOKEN_REFRESH_TIMEOUT_SECONDS,
+    )
+
 
 # Terminal account statuses a PRIOR claim holder may have committed while
 # leaving ``refresh_token_encrypted`` UNCHANGED: a permanent refresh failure
@@ -163,6 +187,27 @@ _TOKEN_REFRESH_CLAIM_POLL_SECONDS = 0.25
 # (unchanged) refresh material must NOT re-exchange the stored consumed/dead
 # token; it must fail closed and surface the terminal state instead.
 _TERMINAL_REFRESH_STATUSES = frozenset({AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED})
+
+# These describe the refresh credential, not an upstream rejection of the
+# access token or termination of the account/session. Only ordinary preflight
+# callers may try a still-unexpired access token after these failures.
+_REFRESH_CREDENTIAL_FAILURE_CODES = frozenset(
+    {
+        "refresh_token_expired",
+        "refresh_token_reused",
+        "refresh_token_invalidated",
+        "invalid_refresh_token",
+        "invalid_grant",
+    }
+)
+
+
+# Preserve the committed diagnosis when an overlapping OAuth exchange reports
+# only a refresh-credential failure. The two session-ended codes share a reason.
+_SESSION_INVALIDATION_CODE_BY_REASON = {
+    PERMANENT_FAILURE_CODES[code]: code
+    for code in ("token_invalidated", "token_expired", "app_session_terminated", "account_auth_invalidated")
+}
 
 
 _RefreshSingleflightKey: TypeAlias = tuple[str, str]
@@ -224,7 +269,7 @@ class _RefreshSingleflight:
                 try:
                     task.result()
                 except RefreshError as exc:
-                    ttl = max(0.0, float(get_settings().proxy_refresh_failure_cooldown_seconds))
+                    ttl = _REFRESH_FAILURE_COOLDOWN_SECONDS
                     if ttl > 0 and not exc.transport_error:
                         self._recent_failures[key] = (
                             time.monotonic() + ttl,
@@ -287,11 +332,40 @@ class AuthManager:
         self._refresh_claims = refresh_claims
 
     async def ensure_fresh(self, account: Account, *, force: bool = False) -> Account:
-        if force or should_refresh(account.last_refresh):
-            account = await _REFRESH_SINGLEFLIGHT.run(
-                _refresh_singleflight_key(self._encryptor, account),
-                lambda: self._run_refresh(account),
-            )
+        if force or (account.status != AccountStatus.REAUTH_REQUIRED and should_refresh(account.last_refresh)):
+            ordinary_active_preflight = not force and account.status == AccountStatus.ACTIVE
+            try:
+                account = await _REFRESH_SINGLEFLIGHT.run(
+                    _refresh_singleflight_key(self._encryptor, account),
+                    lambda: self._run_refresh(account),
+                )
+                if ordinary_active_preflight and account.status == AccountStatus.PAUSED:
+                    raise RefreshError("account_paused", f"Account {account.id} is paused", False)
+            except RefreshError as exc:
+                if (
+                    not ordinary_active_preflight
+                    or not exc.is_permanent
+                    or exc.code not in _REFRESH_CREDENTIAL_FAILURE_CODES
+                ):
+                    raise
+                # Keep recovery outside singleflight: a forced caller sharing
+                # this exchange must still fail after an upstream auth rejection.
+                # Re-read because the owned refresh task (or a peer) may have
+                # updated a different ORM instance. Never clear its warning.
+                latest = await self._repo.get_by_id_fresh(account.id)
+                if (
+                    latest is None
+                    or latest.status != AccountStatus.REAUTH_REQUIRED
+                    or latest.deactivation_reason != PERMANENT_FAILURE_CODES[exc.code]
+                ):
+                    raise
+                try:
+                    expires_at = account_access_token_expires_at(latest, self._encryptor)
+                except (OverflowError, ValueError):
+                    expires_at = None
+                if expires_at is None or expires_at <= time.time():
+                    raise
+                account = _adopt_account_row(account, latest)
         return await self._ensure_chatgpt_account_id(account)
 
     async def _run_refresh(self, account: Account) -> Account:
@@ -342,6 +416,20 @@ class AuthManager:
     async def refresh_account(self, account: Account) -> Account:
         claims = self._refresh_claims if self._refresh_claims is not None else get_refresh_claim_coordinator()
         if claims is None:
+            requested_fingerprint = _refresh_token_material_fingerprint(
+                self._encryptor,
+                account.refresh_token_encrypted,
+            )
+            latest = await self._repo.get_by_id_fresh(account.id)
+            if latest is not None:
+                if (
+                    _refresh_token_material_fingerprint(self._encryptor, latest.refresh_token_encrypted)
+                    != requested_fingerprint
+                ):
+                    return _adopt_account_row(account, latest)
+                _adopt_account_row(account, latest)
+                if account.status in _TERMINAL_REFRESH_STATUSES:
+                    raise _terminal_status_refresh_error(account)
             return await self._perform_refresh(account, refresh_token_encrypted=account.refresh_token_encrypted)
         return await self._refresh_account_with_claim(account, claims)
 
@@ -358,7 +446,6 @@ class AuthManager:
         upstream, so a second concurrent exchange would receive a permanent
         ``refresh_token_reused`` error and could revoke the token family.
         """
-        settings = get_settings()
         requested_fingerprint = _refresh_token_material_fingerprint(
             self._encryptor,
             account.refresh_token_encrypted,
@@ -391,7 +478,7 @@ class AuthManager:
         while True:
             if await claims.try_acquire(
                 account.id,
-                ttl_seconds=settings.token_refresh_claim_ttl_seconds,
+                ttl_seconds=_token_refresh_claim_ttl_seconds(),
                 owner=requested_fingerprint,
             ):
                 # Monotonic deadline covering the ENTIRE claim hold from this
@@ -405,7 +492,7 @@ class AuthManager:
                 # caller's remaining budget so total claim-hold stays within
                 # budget + a small fixed release, and a persist that runs past the
                 # deadline stops (releasing the claim) instead of looping.
-                claim_ttl = max(0.0, float(settings.token_refresh_claim_ttl_seconds))
+                claim_ttl = _token_refresh_claim_ttl_seconds()
                 persist_deadline = time.monotonic() + claim_ttl
                 if caller_deadline is not None:
                     persist_deadline = min(persist_deadline, caller_deadline)
@@ -928,7 +1015,6 @@ class AuthManager:
             if applied:
                 account.status = status
                 account.deactivation_reason = reason
-                mark_account_routing_unavailable(account.id)
                 get_account_selection_cache().invalidate()
                 logger.warning(
                     "Token-refresh compare-and-set for account_id=%s could not persist the freshly "
@@ -999,8 +1085,8 @@ class AuthManager:
         adopted as a peer rotation.
         """
         latest = await self._repo.get_by_id_fresh(account.id)
-        if latest is None:
-            # Account row is gone; nothing to downgrade.
+        if latest is None or latest.status == AccountStatus.PAUSED:
+            # Account row is gone or paused; never downgrade a paused account.
             return None
         if (
             _refresh_token_material_fingerprint(self._encryptor, latest.refresh_token_encrypted)
@@ -1010,6 +1096,13 @@ class AuthManager:
         reason = PERMANENT_FAILURE_CODES.get(exc.code, exc.message)
         status = account_status_for_permanent_failure(exc.code)
         for attempt in range(_TOKEN_CAS_MAX_ATTEMPTS):
+            if latest.status == AccountStatus.PAUSED:
+                return None
+            if exc.code in _REFRESH_CREDENTIAL_FAILURE_CODES and latest.status == AccountStatus.REAUTH_REQUIRED:
+                peer_reason = latest.deactivation_reason
+                peer_code = _SESSION_INVALIDATION_CODE_BY_REASON.get(peer_reason) if peer_reason is not None else None
+                if peer_code is not None and peer_reason is not None:
+                    raise RefreshError(peer_code, peer_reason, True) from exc
             # The FIRST status CAS always runs so a genuine permanent failure is
             # persisted best-effort. The RETRIES are additionally bounded by the
             # claim/caller deadline (not just the attempt count): the status
@@ -1049,13 +1142,16 @@ class AuthManager:
             if applied:
                 account.status = status
                 account.deactivation_reason = reason
-                mark_account_routing_unavailable(account.id)
+                if status == AccountStatus.DEACTIVATED or (
+                    status == AccountStatus.REAUTH_REQUIRED and reauth_reason_blocks_routing(reason)
+                ):
+                    mark_account_routing_unavailable(account.id)
                 get_account_selection_cache().invalidate()
                 return None
             # CAS missed: the freshly observed account state changed between the
             # re-read and the write. Re-read to decide why.
             latest = await self._repo.get_by_id_fresh(account.id)
-            if latest is None:
+            if latest is None or latest.status == AccountStatus.PAUSED:
                 return None
             if (
                 _refresh_token_material_fingerprint(self._encryptor, latest.refresh_token_encrypted)
@@ -1127,7 +1223,7 @@ class AuthManager:
         # ``token_refresh_timeout_override`` (set by the claim path to the
         # remaining budget) only caps the HTTP exchange; without help,
         # ``WorkAdmissionController`` waits up to
-        # ``proxy_admission_wait_timeout_seconds`` for a slot on a saturated
+        # ``ADMISSION_WAIT_TIMEOUT_SECONDS`` for a slot on a saturated
         # token-refresh semaphore BEFORE that HTTP timeout is even armed. Derive
         # one monotonic deadline from the budget and enforce it on BOTH the
         # admission acquire and the exchange so their sum cannot overrun it.
@@ -1202,7 +1298,7 @@ class AuthManager:
         """Acquire token-refresh admission without overrunning the caller budget.
 
         ``WorkAdmissionController`` waits up to
-        ``proxy_admission_wait_timeout_seconds`` for a slot on a saturated
+        ``ADMISSION_WAIT_TIMEOUT_SECONDS`` for a slot on a saturated
         token-refresh semaphore. That wait happens while this shielded task
         already holds the cross-replica DB refresh claim, so it MUST be capped by
         the caller's remaining refresh budget (``deadline``): otherwise a

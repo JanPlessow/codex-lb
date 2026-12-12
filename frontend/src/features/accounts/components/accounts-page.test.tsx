@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
 import { AccountsPage } from "@/features/accounts/components/accounts-page";
+import { useAuthStore } from "@/features/auth/hooks/use-auth";
 import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
+import { ADMIN_PERMISSIONS, createUpstreamProxyAdmin } from "@/test/mocks/factories";
 import type { AccountSummary } from "@/features/accounts/schemas";
 
 vi.mock("@/features/accounts/hooks/use-accounts", () => ({
@@ -65,6 +67,26 @@ vi.mock("@/features/settings/hooks/use-settings", () => ({
 
 const { useAccounts } = await import("@/features/accounts/hooks/use-accounts");
 const mockedUseAccounts = useAccounts as unknown as ReturnType<typeof vi.fn>;
+const { useUpstreamProxyAdmin } = await import("@/features/settings/hooks/use-settings");
+const mockedUseUpstreamProxyAdmin = useUpstreamProxyAdmin as unknown as ReturnType<typeof vi.fn>;
+
+function mockAccountsQuery(accounts: AccountSummary[]) {
+  mockedUseAccounts.mockReturnValue({
+    accountsQuery: { data: accounts, error: null, refetch: vi.fn() },
+    importMutation: idleMutation(),
+    pauseMutation: idleMutation(),
+    resumeMutation: idleMutation(),
+    probeMutation: idleMutation(),
+    usageResetMutation: idleMutation(),
+    deleteMutation: idleMutation(),
+    exportAuthMutation: idleMutation(),
+    setAliasMutation: idleMutation(),
+    limitWarmupMutation: idleMutation(),
+    routingPolicyMutation: idleMutation(),
+    updateMutation: idleMutation(),
+    redeemAllResetCreditsMutation: idleMutation(),
+  } as unknown as ReturnType<typeof useAccounts>);
+}
 
 function idleMutation() {
   return {
@@ -89,6 +111,14 @@ function account(overrides: Partial<AccountSummary>): AccountSummary {
 
 describe("AccountsPage", () => {
   beforeEach(() => {
+    // The auth store starts least-privilege; these cases exercise admin actions.
+    useAuthStore.setState({
+      initialized: true,
+      authenticated: true,
+      role: "admin",
+      permissions: ADMIN_PERMISSIONS,
+      canWrite: true,
+    });
     useAccountQuotaDisplayStore.setState({ quotaDisplay: "weekly" });
     vi.spyOn(Date, "now").mockReturnValue(
       new Date("2026-01-01T12:00:00.000Z").getTime(),
@@ -96,7 +126,128 @@ describe("AccountsPage", () => {
   });
 
   afterEach(() => {
+    localStorage.removeItem("codex-lb-account-sort");
     vi.restoreAllMocks();
+    useAuthStore.setState({ role: "admin", permissions: ADMIN_PERMISSIONS, canWrite: true });
+  });
+
+  it("keeps the upstream-proxy admin query idle and hides OAuth help for read-only guests", () => {
+    useAuthStore.setState({ role: "guest", permissions: ["read"], canWrite: false, initialized: true });
+    // Guests receive a masked identity: no ChatGPT account/workspace ids and a redacted email.
+    mockAccountsQuery([
+      account({
+        accountId: "acc-masked",
+        email: "m***@example.com",
+        displayName: "m***@example.com",
+        chatgptAccountId: null,
+        workspaceId: null,
+      }),
+    ]);
+
+    render(
+      <MemoryRouter>
+        <AccountsPage />
+      </MemoryRouter>,
+    );
+
+    expect(mockedUseUpstreamProxyAdmin).toHaveBeenCalledWith({ enabled: false });
+    expect(screen.queryByRole("button", { name: "Need help?" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add account" })).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "m***@example.com" })).toBeInTheDocument();
+    expect(screen.getAllByText(/Personal \/ unknown workspace/).length).toBeGreaterThan(0);
+  });
+
+  it("does not render cached upstream-proxy data in the proxy-binding panel for read-only guests", () => {
+    useAuthStore.setState({ role: "guest", permissions: ["read"], canWrite: false, initialized: true });
+    // `enabled: false` only stops fetching; an earlier admin session's response
+    // can still be in the cache and must not reach the panel.
+    mockedUseUpstreamProxyAdmin.mockReturnValue({
+      upstreamProxyQuery: { data: createUpstreamProxyAdmin(), error: null },
+      accountBindingMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+      testEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+    });
+    mockAccountsQuery([account({ accountId: "acc_primary" })]);
+
+    render(
+      <MemoryRouter>
+        <AccountsPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("heading", { name: "Accounts" })).toBeInTheDocument();
+    expect(screen.queryByText("Proxy binding")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Account proxy pool" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Primary pool")).not.toBeInTheDocument();
+  });
+
+  it("renders the proxy-binding panel from upstream-proxy data for writers", () => {
+    mockedUseUpstreamProxyAdmin.mockReturnValue({
+      upstreamProxyQuery: { data: createUpstreamProxyAdmin(), error: null },
+      accountBindingMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+      testEndpointMutation: { isPending: false, error: null, mutateAsync: vi.fn() },
+    });
+    mockAccountsQuery([account({ accountId: "acc_primary" })]);
+
+    render(
+      <MemoryRouter>
+        <AccountsPage />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Proxy binding")).toBeInTheDocument();
+  });
+
+  it("enables the upstream-proxy admin query and shows OAuth help for writers", () => {
+    mockAccountsQuery([account({})]);
+
+    render(
+      <MemoryRouter>
+        <AccountsPage />
+      </MemoryRouter>,
+    );
+
+    expect(mockedUseUpstreamProxyAdmin).toHaveBeenCalledWith({ enabled: true });
+    expect(screen.getByRole("button", { name: "Need help?" })).toBeInTheDocument();
+  });
+
+  it("combines the plan filter with status and search", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "plus-active", displayName: "Plus Active" }),
+      account({ accountId: "plus-paused", displayName: "Plus Paused", status: "paused" }),
+      account({ accountId: "free-active", displayName: "Free Active", planType: "free" }),
+    ]);
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by plan" }));
+    await user.click(screen.getByRole("option", { name: "Plus" }));
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by status" }));
+    await user.click(screen.getByRole("option", { name: "Active" }));
+
+    expect(list.getByText("Plus Active")).toBeInTheDocument();
+    expect(list.queryByText("Plus Paused")).not.toBeInTheDocument();
+    expect(list.queryByText("Free Active")).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText("Search accounts..."), "free");
+    expect(list.getByText("No matching accounts")).toBeInTheDocument();
+  });
+
+  it("restores the selected sort when the page is remounted", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "alpha", displayName: "Alpha" }),
+      account({ accountId: "zulu", displayName: "Zulu" }),
+    ]);
+    const page = render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    await user.click(screen.getByRole("combobox", { name: "Sort accounts" }));
+    await user.click(screen.getByRole("option", { name: "Name (Z-A)" }));
+    page.unmount();
+
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+
+    expect(screen.getByRole("combobox", { name: "Sort accounts" })).toHaveTextContent("Name (Z-A)");
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+    expect(list.getAllByText(/^(Alpha|Zulu)$/).map((element) => element.textContent)).toEqual(["Zulu", "Alpha"]);
   });
 
   it("defaults the selected account to the first account after display sorting", () => {

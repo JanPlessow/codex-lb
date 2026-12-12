@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.core.errors import OpenAIErrorEnvelope, openai_error
 from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed
 from app.core.openai.exceptions import ClientPayloadError
-from app.core.openai.model_registry import ModelRegistry, get_model_registry
+from app.core.openai.model_registry import ModelRegistry, canonical_service_tier_value, get_model_registry
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesReasoning,
@@ -51,12 +51,13 @@ _DEFAULT_REASONING_EFFORT_FALLBACK = "low"
 # API callers so the upstream backend only ever sees wire-safe values.
 _REASONING_EFFORT_WIRE_ALIASES: dict[str, str] = {"ultra": "max"}
 
-# Cursor exposes GPT-5 family model labels with UI suffixes such as "Extra
-# High Fast". The ChatGPT/Codex upstream accepts the canonical GPT-5-family
+# Cursor exposes GPT family model labels with UI suffixes such as "Extra
+# High Fast". The ChatGPT/Codex upstream accepts the canonical GPT-family
 # slug plus request fields, not those synthetic suffixes in the model name.
 # Keep this deliberately narrow: only strip known Cursor-style suffix tokens
-# from known GPT-5 base model slugs, and leave every other model untouched.
+# from known GPT base model slugs, and leave every other model untouched.
 _GPT5_ALIAS_BASE_MODELS: tuple[str, ...] = (
+    "gpt-6-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -152,8 +153,28 @@ def validate_reasoning_effort_access(api_key: ApiKeyData | None, effort: str | N
     )
 
 
+def _client_configuration_update_efforts(input_value: JsonValue | None) -> list[str]:
+    """Return explicit effort updates in input order."""
+    efforts: list[str] = []
+    if not is_json_list(input_value):
+        return efforts
+    for item in input_value:
+        if not is_json_mapping(item) or item.get("type") != "configuration_update":
+            continue
+        item_reasoning = item.get("reasoning")
+        if not is_json_mapping(item_reasoning):
+            continue
+        item_effort = item_reasoning.get("effort")
+        if isinstance(item_effort, str) and item_effort.strip():
+            efforts.append(item_effort.strip().lower())
+    return efforts
+
+
 def _client_reasoning_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
     """Return the effort selected by the client before wire normalization.
+
+    An effort in an input item is handled separately. This reads the
+    request-level selection before any configuration update applies.
 
     Cursor encodes its effort in an accepted model alias, where ``xhigh`` is
     later lowered to the upstream's ``high`` value. API-key policies are an
@@ -189,6 +210,41 @@ def _client_reasoning_effort_from_provider_aliases(
                 return extra_effort.strip().lower()
 
     return None
+
+
+def retain_configuration_update_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    """Cache the last explicit configuration update effort on ``payload`` before input trimming."""
+    update_effort = payload._codex_lb_configuration_update_effort
+    if update_effort is None:
+        # Owner-forwarded requests are reparsed without private policy state.
+        update_efforts = _client_configuration_update_efforts(payload.input)
+        if update_efforts:
+            update_effort = update_efforts[-1]
+            payload._codex_lb_configuration_update_effort = update_effort
+    return update_effort
+
+
+def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    """Return the effective client effort for observability consumers.
+
+    ``payload._codex_lb_client_reasoning_effort`` carries the configured
+    selection for policy and source decisions, while the request-level
+    ``reasoning.effort`` stays at the value the client sent at conversation
+    start. An item-driven selection is reported in wire form; every other
+    request reports the request-level field, which already holds the value
+    sent upstream (alias materialization, enforcement and the
+    unsupported-effort fallback all land there).
+    """
+    update_effort = retain_configuration_update_effort(payload)
+    if update_effort is None:
+        return payload.reasoning.effort if payload.reasoning else None
+    normalized_effort = update_effort.strip().lower()
+    wire_effort = resolve_wire_reasoning_effort(normalized_effort)
+    if wire_effort != normalized_effort:
+        return wire_effort
+    if normalized_effort in _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS:
+        return _DEFAULT_REASONING_EFFORT_FALLBACK
+    return normalized_effort
 
 
 def _materialize_provider_reasoning_effort(
@@ -278,14 +334,20 @@ def apply_api_key_enforcement(
     equal the enforced value (including after ``fast`` canonicalizes to
     ``priority``).
     """
-    client_reasoning_effort = payload._codex_lb_client_reasoning_effort or _client_reasoning_effort(payload)
+    update_efforts = _client_configuration_update_efforts(payload.input)
+    update_effort = update_efforts[-1] if update_efforts else None
+    request_reasoning_effort = payload._codex_lb_request_reasoning_effort or _client_reasoning_effort(payload)
+    client_reasoning_effort = payload._codex_lb_client_reasoning_effort or update_effort or request_reasoning_effort
+    payload._codex_lb_request_reasoning_effort = request_reasoning_effort
     payload._codex_lb_client_reasoning_effort = client_reasoning_effort
+    payload._codex_lb_configuration_update_effort = update_effort
     provider_reasoning_effort = _client_reasoning_effort_from_provider_aliases(payload)
-    normalize_upstream_model_alias(payload, prohibit_fast_mode=prohibit_fast_mode)
+    normalize_upstream_model_alias(payload)
 
     if api_key is None:
         _materialize_provider_reasoning_effort(payload, provider_reasoning_effort)
         pre_normalization_effort = normalize_unsupported_reasoning_effort(payload, registry=registry)
+        apply_prohibit_fast_mode(payload, prohibit_fast_mode=prohibit_fast_mode)
         return ApiKeyEnforcementResult(False, pre_normalization_effort)
 
     if api_key.enforced_model:
@@ -301,9 +363,12 @@ def apply_api_key_enforcement(
             )
         payload.model = api_key.enforced_model
         if enforced_model_reasoning_effort is not None:
-            client_reasoning_effort = enforced_model_reasoning_effort
-            payload._codex_lb_client_reasoning_effort = client_reasoning_effort
-        normalize_upstream_model_alias(payload, prohibit_fast_mode=prohibit_fast_mode)
+            request_reasoning_effort = enforced_model_reasoning_effort
+            payload._codex_lb_request_reasoning_effort = request_reasoning_effort
+            if not update_efforts:
+                client_reasoning_effort = enforced_model_reasoning_effort
+                payload._codex_lb_client_reasoning_effort = client_reasoning_effort
+        normalize_upstream_model_alias(payload)
         if (
             responses_input_uses_lite_tools(payload.input)
             and _model_responses_lite_capability(
@@ -318,11 +383,33 @@ def apply_api_key_enforcement(
             )
 
     if api_key.enforced_reasoning_effort is not None:
+        enforced_effort = api_key.enforced_reasoning_effort.strip().lower()
+        # Update items stay verbatim on the wire, so an item that selects a
+        # different effort would still apply upstream after enforcement. Fail
+        # closed instead of reporting an enforced value the backend overrides.
+        conflicting_effort = next((effort for effort in update_efforts if effort != enforced_effort), None)
+        if conflicting_effort is not None:
+            logger.info(
+                "api_key_reasoning_conflicts_with_update request_id=%s key_id=%s update_effort=%s enforced_effort=%s",
+                get_request_id(),
+                api_key.id,
+                conflicting_effort,
+                enforced_effort,
+            )
+            raise ProxyReasoningEffortNotAllowed(
+                f"This API key enforces reasoning effort '{enforced_effort}'; "
+                f"a configuration update asks for '{conflicting_effort}'",
+                param="reasoning.effort",
+            )
         requested_effort = payload.reasoning.effort if payload.reasoning else None
         if payload.reasoning is None:
             payload.reasoning = ResponsesReasoning(effort=api_key.enforced_reasoning_effort)
         else:
             payload.reasoning.effort = api_key.enforced_reasoning_effort
+        request_reasoning_effort = api_key.enforced_reasoning_effort
+        payload._codex_lb_request_reasoning_effort = request_reasoning_effort
+        client_reasoning_effort = api_key.enforced_reasoning_effort
+        payload._codex_lb_client_reasoning_effort = client_reasoning_effort
         if requested_effort != api_key.enforced_reasoning_effort:
             logger.info(
                 "api_key_reasoning_enforced request_id=%s key_id=%s requested_effort=%s enforced_effort=%s",
@@ -333,6 +420,8 @@ def apply_api_key_enforcement(
             )
 
     _materialize_provider_reasoning_effort(payload, provider_reasoning_effort)
+    for effort in update_efforts:
+        validate_reasoning_effort_access(api_key, effort)
     if client_reasoning_effort is not None:
         validate_reasoning_effort_access(api_key, client_reasoning_effort)
         if (
@@ -371,7 +460,32 @@ def apply_api_key_enforcement(
                 api_key.enforced_service_tier,
                 effective_service_tier,
             )
+    apply_prohibit_fast_mode(payload, prohibit_fast_mode=prohibit_fast_mode)
     return ApiKeyEnforcementResult(service_tier_was_enforced, pre_normalization_effort)
+
+
+def apply_prohibit_fast_mode(
+    payload: ResponsesRequest | ResponsesCompactRequest | dict[str, JsonValue],
+    *,
+    prohibit_fast_mode: bool,
+    request_id: str | None = None,
+) -> bool:
+    """Remove a resolved priority tier when the global policy prohibits it."""
+    raw_service_tier = payload.get("service_tier") if isinstance(payload, dict) else payload.service_tier
+    service_tier = raw_service_tier if isinstance(raw_service_tier, str) else None
+    if not prohibit_fast_mode or service_tier is None or canonical_service_tier_value(service_tier) != "priority":
+        return False
+
+    logger.info(
+        "fast_mode_service_tier_prohibited request_id=%s stripped_service_tier=%s",
+        request_id or get_request_id(),
+        service_tier,
+    )
+    if isinstance(payload, dict):
+        payload.pop("service_tier", None)
+    else:
+        payload.service_tier = None
+    return True
 
 
 def apply_enforced_service_tier_model_fallback(
@@ -551,17 +665,13 @@ def model_alias_requests_fast_mode(model: str | None) -> bool:
     return alias is not None and alias[3]
 
 
-def normalize_upstream_model_alias(
-    payload: ResponsesRequest | ResponsesCompactRequest,
-    *,
-    prohibit_fast_mode: bool = False,
-) -> None:
+def normalize_upstream_model_alias(payload: ResponsesRequest | ResponsesCompactRequest) -> None:
     requested_model = payload.model
     alias = _resolve_model_alias_parts(requested_model)
     if alias is None:
         return
 
-    canonical_model, alias_effort, alias_service_tier, alias_requests_fast_mode = alias
+    canonical_model, alias_effort, alias_service_tier, _alias_requests_fast_mode = alias
     if payload.model != canonical_model:
         logger.info(
             "model_alias_normalized request_id=%s requested_model=%s normalized_model=%s",
@@ -589,14 +699,6 @@ def normalize_upstream_model_alias(
             )
 
     if alias_service_tier is not None and getattr(payload, "service_tier", None) is None:
-        if prohibit_fast_mode and alias_requests_fast_mode:
-            logger.info(
-                "model_alias_fast_mode_prohibited request_id=%s requested_model=%s normalized_model=%s",
-                get_request_id(),
-                requested_model,
-                canonical_model,
-            )
-            return
         setattr(payload, "service_tier", alias_service_tier)
         logger.info(
             "model_alias_service_tier_normalized request_id=%s requested_model=%s "
@@ -893,20 +995,25 @@ def _validate_terminal_compaction_trigger_input_items(input_value: list[JsonValu
     return trigger_seen
 
 
-def responses_source_route_excluded(payload: ResponsesRequest) -> bool:
+def responses_source_route_excluded(
+    payload: ResponsesRequest,
+    *,
+    exclude_compaction: bool = True,
+) -> bool:
     """True when a Responses request must stay on subscription accounts.
 
-    A terminal compaction trigger is served by the upstream compact flow on the
-    turn's owner account, and an ``input_file``/``input_image`` file reference
-    is pinned to the subscription account that received the upload — neither
-    can be dispatched to an OpenAI-compatible model source. The HTTP
-    ``/responses`` route and the WebSocket source-ownership guards share this
-    predicate so their notion of source-route eligibility cannot drift.
+    A terminal compaction trigger is served by the upstream compact flow on
+    the turn's owner account (Codex path only — callers set
+    ``exclude_compaction=False`` on ``/v1/responses``, which has no Codex
+    compaction path). An ``input_file``/``input_image`` file reference is
+    pinned to the subscription account that received the upload. Previous
+    response ownership is resolved separately from recorded continuity
+    evidence because response identifier syntax is provider-opaque.
 
     Raises ``ClientPayloadError`` for a malformed compaction trigger, exactly
     like ``strip_terminal_compaction_trigger_input``.
     """
-    if strip_terminal_compaction_trigger_input(payload) is not None:
+    if exclude_compaction and strip_terminal_compaction_trigger_input(payload) is not None:
         return True
     return bool(extract_input_file_ids(payload.input))
 

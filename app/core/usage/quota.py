@@ -19,7 +19,9 @@ def apply_usage_quota(
     credits_unlimited: bool | None = None,
     credits_balance: float | None = None,
     infer_status_from_usage: bool = True,
+    now: float | None = None,
 ) -> tuple[AccountStatus, float | None, float | None]:
+    now = time.time() if now is None else now
     used_percent = primary_used
     reset_at = runtime_reset
 
@@ -39,13 +41,17 @@ def apply_usage_quota(
                     reset_at = None
             else:
                 used_percent = 100.0
-                if infer_status_from_usage:
+                if status == AccountStatus.QUOTA_EXCEEDED or infer_status_from_usage:
                     if secondary_reset is not None:
                         reset_at = secondary_reset
+                    elif reset_at is not None and reset_at <= now:
+                        # Exhaustion without a reset cannot expire through an
+                        # older fallback deadline in foreground selection.
+                        reset_at = None
                     status = AccountStatus.QUOTA_EXCEEDED
                     return status, used_percent, reset_at
         if status == AccountStatus.QUOTA_EXCEEDED:
-            if runtime_reset and runtime_reset > time.time():
+            if runtime_reset and runtime_reset > now:
                 reset_at = runtime_reset
             else:
                 status = AccountStatus.ACTIVE
@@ -66,11 +72,11 @@ def apply_usage_quota(
                 if primary_reset is not None:
                     reset_at = primary_reset
                 else:
-                    reset_at = _fallback_primary_reset(primary_window_minutes) or reset_at
+                    reset_at = _fallback_primary_reset(primary_window_minutes, now=now) or reset_at
                 status = AccountStatus.RATE_LIMITED
                 return status, used_percent, reset_at
         if status == AccountStatus.RATE_LIMITED:
-            if runtime_reset and runtime_reset > time.time():
+            if runtime_reset and runtime_reset > now:
                 reset_at = runtime_reset
             else:
                 status = AccountStatus.ACTIVE
@@ -82,7 +88,7 @@ def apply_usage_quota(
         # account rate-limited indefinitely. Callers that cannot tie the
         # sample to a reset deadline or post-block evidence must preserve
         # the block themselves.
-        if runtime_reset and runtime_reset > time.time():
+        if runtime_reset and runtime_reset > now:
             reset_at = runtime_reset
         else:
             status = AccountStatus.ACTIVE
@@ -91,11 +97,11 @@ def apply_usage_quota(
     return status, used_percent, reset_at
 
 
-def _fallback_primary_reset(primary_window_minutes: int | None) -> float | None:
+def _fallback_primary_reset(primary_window_minutes: int | None, *, now: float) -> float | None:
     window_minutes = primary_window_minutes or usage_core.default_window_minutes("primary")
     if not window_minutes:
         return None
-    return time.time() + float(window_minutes) * 60.0
+    return now + float(window_minutes) * 60.0
 
 
 def _has_credit_override(
@@ -119,11 +125,30 @@ def _has_usable_credits(
 ) -> bool:
     if credits_unlimited is True:
         return True
-    if credits_has is True:
-        return True
     if credits_balance is None:
         return False
     try:
         return float(credits_balance) > 0.0
     except (TypeError, ValueError):
         return False
+
+
+def usage_windows_allow_recovery(
+    primary_used: float | None,
+    secondary_used: float | None,
+    credits_has: bool | None,
+    credits_unlimited: bool | None,
+    credits_balance: float | None,
+) -> bool:
+    """Return whether every known applicable quota window has capacity."""
+    primary_available = primary_used is None or primary_used < 100.0
+    secondary_available = (
+        secondary_used is None
+        or secondary_used < 100.0
+        or _has_usable_credits(
+            credits_has=credits_has,
+            credits_unlimited=credits_unlimited,
+            credits_balance=credits_balance,
+        )
+    )
+    return primary_available and secondary_available and (primary_used is not None or secondary_used is not None)

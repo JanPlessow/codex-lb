@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, Plus, Search } from "lucide-react";
+import { ChevronDown, ChevronUp, Plus, RotateCcw, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -22,7 +22,10 @@ import {
   type AccountSortMode,
 } from "@/features/accounts/sorting";
 import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
+import { cn } from "@/lib/utils";
 import { formatSlug } from "@/utils/formatters";
+
+const ALL_PLANS = "all";
 
 const STATUS_FILTER_OPTIONS = ["all", "active", "paused", "rate_limited", "quota_exceeded", "reauth_required", "deactivated"];
 
@@ -32,6 +35,9 @@ export type AccountListProps = {
   onSelect: (accountId: string) => void;
   onOpenImport: () => void;
   onOpenOauth: () => void;
+  /** Number of accounts that can redeem a reset credit; the action is hidden at zero. */
+  redeemAllAccountCount?: number;
+  onRedeemAllResetCredits?: () => void;
   sortMode?: AccountSortMode;
   onSortModeChange?: (sortMode: AccountSortMode) => void;
   showResetCreditBadges?: boolean;
@@ -44,6 +50,8 @@ export function AccountList({
   onSelect,
   onOpenImport,
   onOpenOauth,
+  redeemAllAccountCount = 0,
+  onRedeemAllResetCredits,
   sortMode,
   onSortModeChange,
   showResetCreditBadges = true,
@@ -51,15 +59,25 @@ export function AccountList({
 }: AccountListProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
+  const [planFilter, setPlanFilter] = useState(ALL_PLANS);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [helpOpen, setHelpOpen] = useState(false);
   const [chooserOpen, setChooserOpen] = useState(false);
   const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
   const activeSortMode = sortMode ?? DEFAULT_ACCOUNT_SORT_MODE;
 
+  const plans = useMemo(
+    () => [...new Set(accounts.map((account) => account.planType).filter(Boolean))].sort(),
+    [accounts],
+  );
+  const selectedPlan = plans.find((plan) => `plan:${plan}` === planFilter);
+
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
     return sortAccountsForDisplay(accounts, quotaDisplay, activeSortMode).filter((account) => {
+      if (selectedPlan && account.planType !== selectedPlan) {
+        return false;
+      }
       if (statusFilter !== "all" && account.status !== statusFilter) {
         return false;
       }
@@ -74,12 +92,12 @@ export function AccountList({
         account.planType.toLowerCase().includes(needle)
       );
     });
-  }, [accounts, quotaDisplay, search, statusFilter, activeSortMode]);
+  }, [accounts, quotaDisplay, search, statusFilter, activeSortMode, selectedPlan]);
 
   return (
     <div className="flex max-h-[calc(100dvh-15rem)] min-h-0 min-w-0 flex-1 flex-col space-y-3">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <div className="relative min-w-0 sm:col-span-2">
+        <div className="relative min-w-0">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/60" aria-hidden />
           <Input
             placeholder={t("accounts.list.searchPlaceholder")}
@@ -88,6 +106,17 @@ export function AccountList({
             className="h-8 pl-8"
           />
         </div>
+        <Select value={selectedPlan ? planFilter : ALL_PLANS} onValueChange={setPlanFilter}>
+          <SelectTrigger size="sm" className="w-full min-w-0" aria-label={t("accounts.list.planFilterAria")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={ALL_PLANS}>{t("accounts.list.allPlans")}</SelectItem>
+            {plans.map((plan) => (
+              <SelectItem key={plan} value={`plan:${plan}`}>{formatSlug(plan)}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Select value={statusFilter} onValueChange={setStatusFilter}>
           <SelectTrigger
             size="sm"
@@ -125,17 +154,19 @@ export function AccountList({
         </Select>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Button
-          type="button"
-          variant="link"
-          size="sm"
-          className="h-auto px-0 text-xs"
-          onClick={() => setHelpOpen((current) => !current)}
-        >
-          {t("accounts.list.needHelp")}
-          {helpOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-        </Button>
+      <div className={cn("flex flex-wrap items-center gap-3", readOnly ? "justify-end" : "justify-between")}>
+        {readOnly ? null : (
+          <Button
+            type="button"
+            variant="link"
+            size="sm"
+            className="h-auto px-0 text-xs"
+            onClick={() => setHelpOpen((current) => !current)}
+          >
+            {t("accounts.list.needHelp")}
+            {helpOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          </Button>
+        )}
         <Button
           type="button"
           size="sm"
@@ -148,7 +179,20 @@ export function AccountList({
         </Button>
       </div>
 
-      {helpOpen ? <WindowsOauthHelp /> : null}
+      {!readOnly && onRedeemAllResetCredits && redeemAllAccountCount > 0 ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="w-full gap-1.5"
+          onClick={onRedeemAllResetCredits}
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          {t("accounts.list.redeemAll", { count: redeemAllAccountCount })}
+        </Button>
+      ) : null}
+
+      {helpOpen && !readOnly ? <WindowsOauthHelp /> : null}
 
       <div
         className="flex-1 min-h-0 space-y-1 overflow-y-auto p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"

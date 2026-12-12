@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import logging
 import secrets
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Final
 from urllib.parse import quote, urlencode
 
 import aiohttp
+from aiohttp_socks import ProxyConnectionError, ProxyError, ProxyTimeoutError
 from pydantic import ValidationError
 
 from app.core.auth.models import DeviceCodePayload, OAuthTokenPayload
@@ -19,20 +23,35 @@ from app.core.clients.codex import (
     create_codex_session,
     require_route_or_direct_egress_opt_in,
 )
-from app.core.clients.http import lease_http_session
+from app.core.clients.http import _safe_json, lease_http_session
 from app.core.config.settings import (
     AUTH_BASE_URL,
     OAUTH_CLIENT_ID,
     OAUTH_ORIGINATOR,
     OAUTH_REDIRECT_URI,
     OAUTH_SCOPE,
-    get_settings,
 )
 from app.core.types import JsonObject
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.request_id import get_request_id
 
 logger = logging.getLogger(__name__)
+
+# Total timeout of one OAuth HTTP exchange (token, device-code, refresh via the
+# authorization-code path); fixed since issue #1340 / PRINCIPLES.md P2. Callers
+# may still pass an explicit ``timeout_seconds``.
+OAUTH_TIMEOUT_SECONDS: Final[float] = 30.0
+
+# Direct-egress OAuth posts (authorization-code exchange, device-code request,
+# device-token poll) can fail before any response arrives: the auth host is
+# unreachable, the connection is refused, the configured proxy egress fails, or
+# the exchange times out. aiohttp raises a bare ``ClientError``/``TimeoutError``
+# for those, which escaped the account-add flows as unhandled 500s (#2601), so
+# they are mapped to this error code. The message is deliberately fixed: aiohttp
+# exception text can embed the request URL and any proxy credentials it carries,
+# and the client must never echo those back.
+OAUTH_TRANSPORT_ERROR_CODE: Final[str] = "transport_error"
+OAUTH_TRANSPORT_ERROR_MESSAGE: Final[str] = "Could not reach the OpenAI auth server; check network/proxy egress"
 
 
 @dataclass(frozen=True)
@@ -110,7 +129,6 @@ async def exchange_authorization_code(
     codex_client: CodexClient | None = None,
     allow_direct_egress: bool = False,
 ) -> OAuthTokens:
-    settings = get_settings()
     url = f"{(base_url or AUTH_BASE_URL).rstrip('/')}/oauth/token"
     payload = {
         "grant_type": "authorization_code",
@@ -120,7 +138,7 @@ async def exchange_authorization_code(
         "redirect_uri": redirect_uri or OAUTH_REDIRECT_URI,
     }
     encoded = urlencode(payload, quote_via=quote)
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds or settings.oauth_timeout_seconds)
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds or OAUTH_TIMEOUT_SECONDS)
 
     headers = {"Content-Type": "application/x-www-form-urlencoded"}
     request_id = get_request_id()
@@ -138,7 +156,7 @@ async def exchange_authorization_code(
             codex_client=codex_client,
             data=encoded,
             headers=headers,
-            timeout=timeout_seconds or settings.oauth_timeout_seconds,
+            timeout=timeout_seconds or OAUTH_TIMEOUT_SECONDS,
         )
         data = await _safe_codex_json(resp)
         payload = _validate_oauth_token_payload(data, "OAuth token response invalid")
@@ -148,7 +166,8 @@ async def exchange_authorization_code(
             raise _oauth_error_from_payload(payload, status)
         return _parse_tokens(payload)
     async with lease_http_session(session) as client_session:
-        async with client_session.post(
+        async with _post_auth_request(
+            client_session,
             url,
             data=encoded,
             headers=headers,
@@ -184,13 +203,12 @@ async def request_device_code(
     codex_client: CodexClient | None = None,
     allow_direct_egress: bool = False,
 ) -> DeviceCode:
-    settings = get_settings()
     auth_base = (base_url or AUTH_BASE_URL).rstrip("/")
     url = f"{auth_base}/api/accounts/deviceauth/usercode"
     payload = {
         "client_id": client_id or OAUTH_CLIENT_ID,
     }
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds or settings.oauth_timeout_seconds)
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds or OAUTH_TIMEOUT_SECONDS)
 
     headers: dict[str, str] = {}
     request_id = get_request_id()
@@ -208,7 +226,7 @@ async def request_device_code(
             codex_client=codex_client,
             json=payload,
             headers=headers,
-            timeout=timeout_seconds or settings.oauth_timeout_seconds,
+            timeout=timeout_seconds or OAUTH_TIMEOUT_SECONDS,
         )
         data = await _safe_codex_json(resp)
         status = _codex_status(resp)
@@ -227,7 +245,7 @@ async def request_device_code(
         payload_data = _validate_device_code_payload(data)
     else:
         async with lease_http_session(session) as client_session:
-            async with client_session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
+            async with _post_auth_request(client_session, url, json=payload, headers=headers, timeout=timeout) as resp:
                 data = await _safe_json(resp)
                 if resp.status >= 400:
                     if resp.status == 404:
@@ -281,10 +299,9 @@ async def exchange_device_token(
     codex_client: CodexClient | None = None,
     allow_direct_egress: bool = False,
 ) -> OAuthTokens | None:
-    settings = get_settings()
     url = f"{(base_url or AUTH_BASE_URL).rstrip('/')}/api/accounts/deviceauth/token"
     payload = {"device_auth_id": device_auth_id, "user_code": user_code}
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds or settings.oauth_timeout_seconds)
+    timeout = aiohttp.ClientTimeout(total=timeout_seconds or OAUTH_TIMEOUT_SECONDS)
 
     headers: dict[str, str] = {}
     request_id = get_request_id()
@@ -302,7 +319,7 @@ async def exchange_device_token(
             codex_client=codex_client,
             json=payload,
             headers=headers,
-            timeout=timeout_seconds or settings.oauth_timeout_seconds,
+            timeout=timeout_seconds or OAUTH_TIMEOUT_SECONDS,
         )
         data = await _safe_codex_json(resp)
         payload_data = _validate_oauth_token_payload(data, "Device auth response invalid")
@@ -318,7 +335,7 @@ async def exchange_device_token(
             return None
     else:
         async with lease_http_session(session) as client_session:
-            async with client_session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
+            async with _post_auth_request(client_session, url, json=payload, headers=headers, timeout=timeout) as resp:
                 data = await _safe_json(resp)
                 payload_data = _validate_oauth_token_payload(data, "Device auth response invalid")
                 if resp.status in (403, 404):
@@ -370,13 +387,42 @@ def _parse_tokens(payload: OAuthTokenPayload) -> OAuthTokens:
     )
 
 
-async def _safe_json(resp: aiohttp.ClientResponse) -> JsonObject:
+@asynccontextmanager
+async def _post_auth_request(
+    client_session: aiohttp.ClientSession,
+    url: str,
+    **kwargs: Any,
+) -> AsyncGenerator[aiohttp.ClientResponse]:
+    """Post to the auth server, translating transport failures into ``OAuthError``.
+
+    The single boundary every direct-egress OAuth exchange passes through, so a
+    connection, proxy, TLS, read, or timeout failure becomes a mapped OAuth
+    failure (with a credential-free message) instead of an unhandled 500.
+    Mirrors ``_codex_post`` for the routed path.
+    """
+
     try:
-        data = await resp.json(content_type=None)
-    except Exception:
-        text = await resp.text()
-        return {"error": {"message": text.strip()}}
-    return data if isinstance(data, dict) else {"error": {"message": str(data)}}
+        async with client_session.post(url, **kwargs) as resp:
+            yield resp
+    except (
+        aiohttp.ClientError,
+        asyncio.TimeoutError,
+        ProxyConnectionError,
+        ProxyError,
+        ProxyTimeoutError,
+    ) as exc:
+        # The shared session dials SOCKS proxies through aiohttp-socks, whose
+        # ProxyConnectionError, ProxyError, and ProxyTimeoutError derive directly
+        # from Exception rather than aiohttp.ClientError or TimeoutError. Class
+        # name only: transport messages embed the target URL and proxy
+        # credentials.
+        logger.warning(
+            "OAuth transport failure request_id=%s exception_type=%s",
+            get_request_id(),
+            type(exc).__name__,
+        )
+        # Unchained so no traceback logged further up prints that message.
+        raise OAuthError(OAUTH_TRANSPORT_ERROR_CODE, OAUTH_TRANSPORT_ERROR_MESSAGE) from None
 
 
 async def _codex_post(

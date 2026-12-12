@@ -4,9 +4,19 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    SerializeAsAny,
+    SkipValidation,
+    field_validator,
+    model_validator,
+)
 
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.tool_call_safety import is_downstream_side_effect_tool_call_item
@@ -15,12 +25,33 @@ from app.core.utils.json_guards import is_json_list, is_json_mapping
 
 type MutableJsonObject = dict[str, JsonValue]
 
+# Passthrough request fields (``input``, ``tools``, ``messages``, ``schema``)
+# arrive from ``json.loads`` and are forwarded upstream as-is, so validating
+# every node against the recursive ``JsonValue`` union only burns CPU (a
+# Python-level ``Mapping`` ABC ``isinstance`` per dict node) and copies the
+# tree. ``SkipValidation`` keeps the client's objects; ``SerializeAsAny``
+# (inner) serializes them by runtime type instead of through a wrap
+# serializer, which keeps ``model_dump(mode="json")`` byte-identical and
+# faster. Field validators still run, so shape checks live there. The
+# subscript form expands to ``Annotated[T, SerializeAsAny(), SkipValidation()]``
+# (``SerializeAsAny`` inner, ``SkipValidation`` outermost) and type-checks as ``T``.
+type PassthroughJsonValue = SkipValidation[SerializeAsAny[JsonValue]]
+type PassthroughJsonList = SkipValidation[SerializeAsAny[list[JsonValue]]]
+
+# pydantic-core's serializer refuses container nesting deeper than ~250 levels
+# (a 500 from ``model_dump`` long after validation); deep validation used to
+# reject such bodies first (``recursion_loop`` -> 400), so the passthrough
+# validators keep that contract with an explicit, cheaper depth check.
+PASSTHROUGH_MAX_DEPTH = 200
+_JSON_CONTAINER_TYPES = (dict, list)
+
 _RESPONSES_INCLUDE_ALLOWLIST = {
     "code_interpreter_call.outputs",
     "computer_call_output.output.image_url",
     "file_search_call.results",
     "message.input_image.image_url",
     "message.output_text.logprobs",
+    "output.encrypted_content",
     "reasoning.encrypted_content",
     "web_search_call.action.sources",
 }
@@ -89,7 +120,29 @@ def normalize_tool_choice(choice: JsonValue | None) -> JsonValue | None:
     return choice
 
 
+def validate_passthrough_depth(value: object, *, limit: int = PASSTHROUGH_MAX_DEPTH) -> None:
+    """Reject JSON nested deeper than ``limit`` container levels (iterative walk over
+    ``dict``/``list`` nodes; ``isinstance`` because the WebSocket parser yields ``dict`` subclasses)."""
+    if not isinstance(value, _JSON_CONTAINER_TYPES):
+        return
+    frontier: list[object] = [value]
+    depth = 0
+    while frontier:
+        depth += 1
+        if depth > limit:
+            raise ValueError(f"nesting exceeds {limit} levels")
+        next_frontier: list[object] = []
+        for node in frontier:
+            children: Iterable[object] = node.values() if isinstance(node, dict) else cast(list[object], node)
+            next_frontier.extend([child for child in children if isinstance(child, _JSON_CONTAINER_TYPES)])
+        frontier = next_frontier
+
+
 def validate_tool_types(tools: list[JsonValue], *, allow_builtin_tools: bool = False) -> list[JsonValue]:
+    # ``tools`` skips pydantic's ``list`` validation, so the array check that
+    # used to yield ``list_type`` lives here (same ``param``: ``tools``).
+    if not isinstance(tools, list):
+        raise ValueError("tools must be an array")
     normalized_tools: list[JsonValue] = []
     for tool in tools:
         if not is_json_mapping(tool):
@@ -107,28 +160,6 @@ def validate_tool_types(tools: list[JsonValue], *, allow_builtin_tools: bool = F
                 raise ValueError(f"Unsupported tool type: {tool_type}")
         normalized_tools.append(tool)
     return normalized_tools
-
-
-def _has_input_file_id(input_items: list[JsonValue]) -> bool:
-    for item in input_items:
-        if not is_json_mapping(item):
-            continue
-        item_mapping = item
-        if _is_input_file_with_id(item_mapping):
-            return True
-        content = item_mapping.get("content")
-        if is_json_list(content):
-            parts = content
-        elif is_json_mapping(content):
-            parts = [content]
-        else:
-            parts = []
-        for part in parts:
-            if not is_json_mapping(part):
-                continue
-            if _is_input_file_with_id(part):
-                return True
-    return False
 
 
 def _is_input_file_with_id(item: Mapping[str, JsonValue]) -> bool:
@@ -285,6 +316,26 @@ def _is_preserved_non_message_directive(item: Mapping[str, JsonValue]) -> bool:
     return item_type is not None and item_type != "message"
 
 
+def _extract_non_string_tool_output_ids(input_items: list[JsonValue]) -> dict[int, JsonValue]:
+    raw_ids: dict[int, JsonValue] = {}
+    sanitized_index = 0
+    for item in input_items:
+        item_mapping = _json_mapping_or_none(item)
+        if item_mapping is not None and _is_preserved_non_message_directive(item_mapping):
+            sanitized_index += 1
+            continue
+        sanitized_item = _sanitize_interleaved_reasoning_input_item(item)
+        if sanitized_item is None:
+            continue
+        sanitized_mapping = _json_mapping_or_none(sanitized_item)
+        if sanitized_mapping is not None and sanitized_mapping.get("role") == "tool" and "id" in sanitized_mapping:
+            item_id = sanitized_mapping["id"]
+            if not isinstance(item_id, str):
+                raw_ids[sanitized_index] = item_id
+        sanitized_index += 1
+    return raw_ids
+
+
 def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     sanitized_input: list[JsonValue] = []
     for item in input_items:
@@ -303,7 +354,7 @@ def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     return sanitized_input
 
 
-def _normalize_responses_input_instructions(data: JsonValue) -> JsonValue:
+def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_instructions: bool = False) -> JsonValue:
     if not is_json_mapping(data):
         return data
     input_value = data.get("input")
@@ -314,6 +365,7 @@ def _normalize_responses_input_instructions(data: JsonValue) -> JsonValue:
     # developer message into the top-level ``instructions`` field.
     if responses_input_uses_lite_tools(input_value):
         return data
+    keep_json_mentions = keep_json_mode_instructions and _requests_json_object_format(data.get("text"))
 
     instruction_parts: list[str] = []
     input_items: list[JsonValue] = []
@@ -340,6 +392,15 @@ def _normalize_responses_input_instructions(data: JsonValue) -> JsonValue:
             input_items.append(item)
             continue
         instruction_text, preserved_content = _split_responses_instruction_item_content(item_mapping)
+        if keep_json_mentions and _mentions_json(instruction_text):
+            # JSON mode only counts a JSON mention inside input messages, not in
+            # top-level instructions. Keep this instruction where it is, as a
+            # developer message: upstream rejects the system role in input.
+            kept_item = dict(item_mapping)
+            kept_item["role"] = "developer"
+            input_items.append(kept_item)
+            changed = True
+            continue
         if instruction_text:
             instruction_parts.append(instruction_text)
         if preserved_content is not None:
@@ -361,6 +422,20 @@ def _normalize_responses_input_instructions(data: JsonValue) -> JsonValue:
     normalized["instructions"] = merged_instructions
     normalized["input"] = input_items
     return normalized
+
+
+def _mentions_json(text: str) -> bool:
+    return "json" in text.lower()
+
+
+def _requests_json_object_format(text: JsonValue) -> bool:
+    if isinstance(text, ResponsesTextControls):
+        return text.format is not None and text.format.type == "json_object"
+    text_mapping = _json_mapping_or_none(text)
+    if text_mapping is None:
+        return False
+    text_format = _json_mapping_or_none(text_mapping.get("format"))
+    return text_format is not None and text_format.get("type") == "json_object"
 
 
 def _is_responses_lite_input(input_value: list[JsonValue]) -> bool:
@@ -410,11 +485,6 @@ def _split_responses_instruction_item_content(item: Mapping[str, JsonValue]) -> 
     if text is not None:
         return text, None
     return "", content
-
-
-def _responses_instruction_item_text(item: Mapping[str, JsonValue]) -> str:
-    instruction_text, _ = _split_responses_instruction_item_content(item)
-    return instruction_text
 
 
 def _responses_instruction_content_text(content: JsonValue) -> str | None:
@@ -501,11 +571,15 @@ def _normalize_tool_input_item(value: Mapping[str, JsonValue]) -> JsonValue:
         raise ValueError("tool input items must include 'tool_call_id'")
     output = value.get("output")
     output_value = output if output is not None else value.get("content")
-    return {
+    normalized: dict[str, JsonValue] = {
         "type": "function_call_output",
         "call_id": resolved_call_id,
         "output": _normalize_tool_output_value(output_value),
     }
+    item_id = value.get("id")
+    if isinstance(item_id, str):
+        normalized["id"] = item_id
+    return normalized
 
 
 def _normalize_tool_output_value(content: JsonValue) -> str:
@@ -599,8 +673,14 @@ class ResponsesTextFormat(BaseModel):
 
     type: str | None = None
     strict: bool | None = None
-    schema_: JsonValue | None = Field(default=None, alias="schema")
+    schema_: PassthroughJsonValue = Field(default=None, alias="schema")
     name: str | None = None
+
+    @field_validator("schema_")
+    @classmethod
+    def _validate_schema_depth(cls, value: JsonValue) -> JsonValue:
+        validate_passthrough_depth(value)
+        return value
 
 
 class ResponsesTextControls(BaseModel):
@@ -613,17 +693,48 @@ class ResponsesTextControls(BaseModel):
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
+    _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
+    _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _move_input_instruction_messages(cls, data: JsonValue) -> JsonValue:
-        return _normalize_responses_input_instructions(data)
+    def _move_input_instruction_messages(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler["ResponsesRequest"],
+    ) -> "ResponsesRequest":
+        if isinstance(data, cls):
+            request = handler(data)
+            if (
+                data._codex_lb_raw_tool_output_ids
+                and data.input is data._codex_lb_raw_tool_output_input_ref
+                and isinstance(request.input, list)
+                and len(request.input) == len(data.input)
+            ):
+                request._codex_lb_raw_tool_output_ids = dict(data._codex_lb_raw_tool_output_ids)
+                request._codex_lb_raw_tool_output_input_ref = request.input
+            return request
+        # Compact requests drop ``text`` before upstream, so only this request
+        # type can carry JSON mode.
+        normalized_data = _normalize_responses_input_instructions(data, keep_json_mode_instructions=True)
+        raw_tool_output_ids: dict[int, JsonValue] = {}
+        if is_json_mapping(normalized_data):
+            input_value = normalized_data.get("input")
+            if is_json_list(input_value):
+                raw_tool_output_ids = _extract_non_string_tool_output_ids(input_value)
+        request = handler(normalized_data)
+        if raw_tool_output_ids and isinstance(request.input, list):
+            request._codex_lb_raw_tool_output_ids = raw_tool_output_ids
+            request._codex_lb_raw_tool_output_input_ref = request.input
+        return request
 
     model: str = Field(min_length=1)
     instructions: str
-    input: JsonValue
-    tools: list[JsonValue] = Field(default_factory=list)
+    input: PassthroughJsonValue
+    tools: PassthroughJsonList = Field(default_factory=list)
     tool_choice: str | JsonObject | None = None
     parallel_tool_calls: bool | None = None
     reasoning: ResponsesReasoning | None = None
@@ -649,8 +760,8 @@ class ResponsesRequest(BaseModel):
             normalized = _normalize_input_text(value)
             return _sanitize_input_items(normalized)
         if is_json_list(value):
-            input_items = value
-            return _sanitize_input_items(input_items)
+            validate_passthrough_depth(value)
+            return _sanitize_input_items(value)
         raise ValueError("input must be a string or array")
 
     @field_validator("include")
@@ -686,7 +797,9 @@ class ResponsesRequest(BaseModel):
     @field_validator("tools")
     @classmethod
     def _validate_tools(cls, value: list[JsonValue]) -> list[JsonValue]:
-        return validate_tool_types(value, allow_builtin_tools=True)
+        validated = validate_tool_types(value, allow_builtin_tools=True)
+        validate_passthrough_depth(validated)
+        return validated
 
     @field_validator("tool_choice")
     @classmethod
@@ -737,13 +850,43 @@ class ResponsesRequest(BaseModel):
         _normalize_compaction_trigger_singleton(payload)
         return payload
 
+    def replay_safety_input(self) -> JsonValue:
+        """Return ``input`` with raw non-string tool-role ``id`` evidence restored for replay guards."""
+        if (
+            not self._codex_lb_raw_tool_output_ids
+            or not isinstance(self.input, list)
+            or self.input is not self._codex_lb_raw_tool_output_input_ref
+        ):
+            return self.input
+        items = list(self.input)
+        for index, raw_id in self._codex_lb_raw_tool_output_ids.items():
+            if 0 <= index < len(items):
+                item_mapping = _json_mapping_or_none(items[index])
+                if item_mapping is not None:
+                    updated = dict(item_mapping)
+                    updated["id"] = raw_id
+                    items[index] = updated
+        return items
+
     def to_replay_safety_payload(self) -> JsonObject:
-        return _strip_unsupported_fields(self.model_dump_for_forwarding(), strip_replayed_tool_call_namespaces=False)
+        payload = _strip_unsupported_fields(
+            self.model_dump_for_forwarding(),
+            strip_replayed_tool_call_namespaces=False,
+        )
+        if (
+            self._codex_lb_raw_tool_output_ids
+            and isinstance(self.input, list)
+            and self.input is self._codex_lb_raw_tool_output_input_ref
+        ):
+            payload["input"] = self.replay_safety_input()
+        return payload
 
 
 class ResponsesCompactRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod
@@ -752,7 +895,7 @@ class ResponsesCompactRequest(BaseModel):
 
     model: str = Field(min_length=1)
     instructions: str
-    input: JsonValue
+    input: PassthroughJsonValue
     reasoning: ResponsesReasoning | None = None
     store: bool = False
     service_tier: str | None = None
@@ -767,8 +910,8 @@ class ResponsesCompactRequest(BaseModel):
             normalized = _normalize_input_text(value)
             return _sanitize_input_items(normalized)
         if is_json_list(value):
-            input_items = value
-            return _sanitize_input_items(input_items)
+            validate_passthrough_depth(value)
+            return _sanitize_input_items(value)
         raise ValueError("input must be a string or array")
 
     @model_validator(mode="before")

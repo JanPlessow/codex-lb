@@ -5,6 +5,8 @@ repo_url: https://github.com/Soju06/codex-lb
 repo_name: Soju06/codex-lb
 edit_uri: edit/main/docs/
 docs_dir: docs
+exclude_docs: |
+  /reviews/
 
 theme:
   name: material
@@ -59,10 +61,12 @@ nav:
   - Client Setup: client-setup.md
   - Live Voice: live-voice.md
   - Conversations: conversations.md
+  - Session Metadata Repair: session-metadata.md
   - Usage Reporting: usage-reporting.md
   - Configuration: configuration.md
   - Anonymous Telemetry: telemetry.md
   - Authentication: authentication.md
+  - Company Sign-In: sso.md
   - API Keys: api-keys.md
   - Routing: routing.md
   - Database: database.md
@@ -72,4 +76,8 @@ nav:
       - Remote Access: deployment/remote.md
   - Reference:
       - Settings: reference/settings.md
+      - Session Retagging: session-retag.md
+  - Traffic Parity: traffic-parity.md
+  - Development:
+      - Rust Migration Architecture: rust-architecture.md
   - Troubleshooting: troubleshooting.md

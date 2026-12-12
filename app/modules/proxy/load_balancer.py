@@ -4,10 +4,9 @@ import asyncio
 import inspect
 import json
 import logging
-import time
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Iterable
 from uuid import uuid4
 
@@ -23,7 +22,6 @@ from app.core.balancer import (
     ROUTING_POLICY_PRESERVE,
     TRAFFIC_CLASS_FOREGROUND,
     TRAFFIC_CLASS_OPPORTUNISTIC,
-    USAGE_LIMIT_REACHED,
     AccountState,
     ResetPreferenceWindow,
     RoutingCostsByAccount,
@@ -35,13 +33,13 @@ from app.core.balancer import (
     handle_rate_limit,
     plausible_rate_limit_reset_at,
 )
-from app.core.balancer import (
-    select_account as select_account,
-)
+from app.core.balancer import select_account as select_account
 from app.core.balancer.types import UpstreamError
-from app.core.config import settings as config_settings
+from app.core.clock import REAL_CLOCK, REAL_SCHEDULER, Clock, Scheduler
+from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
+from app.core.crypto import TokenEncryptor
 from app.core.metrics.prometheus import (
     PROMETHEUS_AVAILABLE,
     account_cap_rejections_total,
@@ -53,23 +51,75 @@ from app.core.metrics.prometheus import (
     stream_pool_capacity,
     stream_pool_inflight,
 )
-from app.core.openai.model_registry import canonical_service_tier_value, get_model_registry
+from app.core.openai.model_registry import get_model_registry
 from app.core.plan_types import account_plan_matches_allowed, normalize_account_plan_type
 from app.core.resilience.circuit_breaker import are_all_account_circuit_breakers_open
 from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
-from app.core.usage.quota import apply_usage_quota
-from app.core.utils.time import utcnow
+from app.core.resilience.toggles import resolve_resilience_toggles
+from app.core.usage import select_long_window_entry as _select_long_window_entry
+from app.core.usage.quota import apply_usage_quota, usage_windows_allow_recovery
+from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
+from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
+from app.db.snapshot import clone_row
+from app.modules.proxy._load_balancer import quota_recovery
+from app.modules.proxy._load_balancer.error_rate import (
+    ErrorRateWeightingPolicy,
+    error_rate_weight_multiplier,
+    record_outcome_locked,
+)
+from app.modules.proxy._load_balancer.latency_cohort import apply_latency_cohort_weights
+from app.modules.proxy._load_balancer.model_eligibility import (
+    _ADDITIONAL_QUOTA_EXEMPT_PLAN_TYPES,
+    CatalogOmissionQuotaAdmission,
+    _additional_quota_applies_to_plan,  # noqa: F401
+    _additional_quota_eligibility,
+    _additional_usage_is_exhausted,  # noqa: F401
+    _catalog_omission_quota_admission,
+    _effective_model_service_tier,  # noqa: F401
+    _gated_limit_name_for_model,
+    _latest_additional_by_key,
+    _ModelAccountFilterResult,
+    _normalize_model_id,  # noqa: F401
+)
+from app.modules.proxy._load_balancer.model_eligibility import (
+    _filter_accounts_for_model as _filter_accounts_for_model_impl,
+)
+from app.modules.proxy._load_balancer.model_eligibility import (
+    _filter_accounts_for_model_with_catalog_evidence as _filter_accounts_for_model_with_catalog_evidence_impl,
+)
+from app.modules.proxy._load_balancer.model_eligibility import (
+    _mapped_model_has_registry_entry as _mapped_model_has_registry_entry_impl,
+)
+from app.modules.proxy._load_balancer.opportunistic_admission import (
+    OPPORTUNISTIC_BURN_WINDOW_CLOSED,
+    OpportunisticAdmissionRequest,
+    apply_lease_release,
+    detached_runtime_snapshot,
+    run_opportunistic_admission,
+)
+from app.modules.proxy._load_balancer.quarantine import apply_local_routing_quarantine
+from app.modules.proxy._load_balancer.quota_selection import (
+    StandardQuotaWindows,
+    WeeklyQuota,
+    WeeklyQuotaDiscovery,
+    effective_standard_windows,
+    extract_credit_status,
+    health_tier_primary_used,
+    normalize_usage_inputs,
+    usage_entry_is_recent_enough,
+    usage_entry_recorded_after_block,
+)
 from app.modules.proxy._load_balancer.sticky_selection import (
     _STICKY_EXISTING_UNSET,
     SelectionInputsProtocol,
     StickySelectionRequest,
-    _account_cap_error_code,
     _clone_account,
-    _filter_states_for_account_caps,
-    _select_account_preferring_budget_safe,
     _StickySelectionOutcome,
+    lookup_initial_sticky_owners,
+    prepare_selection_states,
+    resolved_hard_sticky_owner_id,
     run_sticky_selection_path,
 )
 from app.modules.proxy._load_balancer.sticky_selection import (
@@ -81,9 +131,7 @@ from app.modules.proxy._load_balancer.sticky_selection import (
 from app.modules.proxy._load_balancer.sticky_selection import (
     _filter_recovery_probe_candidates as _filter_recovery_probe_candidates,
 )
-from app.modules.proxy._load_balancer.sticky_selection import (
-    _persist_sticky_mutation as _persist_sticky_mutation,
-)
+from app.modules.proxy._load_balancer.sticky_selection import _persist_sticky_mutation as _persist_sticky_mutation
 from app.modules.proxy._load_balancer.sticky_selection import (
     _probing_result_requires_recovery_reservation as _probing_result_requires_recovery_reservation,
 )
@@ -91,13 +139,19 @@ from app.modules.proxy._load_balancer.sticky_selection import (
     _restore_sticky_mutation as _restore_sticky_mutation,
 )
 from app.modules.proxy._load_balancer.sticky_selection import (
-    _select_with_stickiness as _run_select_with_stickiness,
+    _select_account_preferring_budget_safe as _select_account_preferring_budget_safe,
 )
+from app.modules.proxy._load_balancer.sticky_selection import _select_with_stickiness as _run_select_with_stickiness
 from app.modules.proxy._load_balancer.sticky_selection import (
     _state_above_budget_threshold as _state_above_budget_threshold,
 )
 from app.modules.proxy._load_balancer.sticky_selection import (
     _state_above_sticky_budget_threshold as _state_above_sticky_budget_threshold,
+)
+from app.modules.proxy._load_balancer.tunables import (
+    RoutingTunables,
+    account_lease_stale_ttl_seconds,
+    resolve_routing_tunables,
 )
 from app.modules.proxy._load_balancer.types import (
     AccountConcurrencyCaps,
@@ -110,8 +164,14 @@ from app.modules.proxy._load_balancer.unbound_selection import (
     UnboundSelectionRequest,
     run_unbound_selection_path,
 )
+from app.modules.proxy._load_balancer.usage_recovery import (
+    _rate_limited_freshness_entry,
+)
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
-from app.modules.proxy.additional_model_limits import get_additional_quota_key_for_model_id
+from app.modules.proxy.account_eligibility import (
+    account_access_token_expires_at,
+    all_accounts_require_reauthentication,
+)
 from app.modules.proxy.affinity import _CodexSessionSource
 from app.modules.proxy.cap_partitioning import (
     configured_account_concurrency_caps,
@@ -128,65 +188,27 @@ from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
 from app.modules.quota_planner.logic import PlannerSettings
 from app.modules.usage.additional_quota_keys import (
     canonicalize_additional_quota_key,
-    get_additional_quota_definition,
     get_additional_quota_routing_policy,
+    normalize_additional_quota_key,
 )
-from app.modules.usage.mappers import usage_history_to_window_row
 
 if TYPE_CHECKING:
     from app.modules.accounts.repository import AccountsRepository
-    from app.modules.proxy.sticky_repository import StickyOwnerLookup, StickySessionsRepository
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
 
 logger = logging.getLogger(__name__)
-
-# Rows written by the same upstream fetch land within milliseconds of each
-# other; a sibling row only proves a *later* fetch (one that no longer
-# reported the stale window) when it is newer by more than this margin.
-_SIBLING_FETCH_MARGIN_SECONDS = 5.0
-
-_UsageWindowEntry = UsageHistory | AdditionalUsageHistory
-
-_ACCOUNT_STREAM_LEASE_STALE_GRACE_SECONDS = 60.0
-
-_DEFAULT_USAGE_REFRESH_INTERVAL_SECONDS = 60
 
 NO_PLAN_SUPPORT_FOR_MODEL = "no_plan_support_for_model"
 ADDITIONAL_QUOTA_DATA_UNAVAILABLE = "additional_quota_data_unavailable"
 ADDITIONAL_QUOTA_EXHAUSTED = "quota_exhausted"
 NO_ADDITIONAL_QUOTA_ELIGIBLE_ACCOUNTS = "no_additional_quota_eligible_accounts"
-_ADDITIONAL_QUOTA_EXEMPT_PLAN_TYPES = frozenset({"free", "plus", "edu"})
 _ROUTING_POLICY_NORMAL = "normal"
 _ACCOUNT_ROUTING_POLICIES = frozenset({_ROUTING_POLICY_NORMAL, ROUTING_POLICY_BURN_FIRST, ROUTING_POLICY_PRESERVE})
 _ADDITIONAL_QUOTA_ROUTING_POLICIES = _ACCOUNT_ROUTING_POLICIES | frozenset({"inherit"})
-OPPORTUNISTIC_BURN_WINDOW_CLOSED = "opportunistic_burn_window_closed"
 CONTINUITY_OWNER_UNAVAILABLE = "continuity_owner_unavailable"
 CONTINUITY_OWNER_POLICY_CONFLICT = "continuity_owner_policy_conflict"
 _AMBIGUOUS_CONVERSATION_OWNER_CODE = "conversation_owner_unavailable"
 _AMBIGUOUS_CONVERSATION_OWNER_MESSAGE = "Conversation owner cannot be determined from the eligible account pool"
-
-
-@dataclass(frozen=True, slots=True)
-class _NormalizedUsageInputs:
-    primary_used: float | None
-    primary_reset: int | None
-    primary_window_minutes: int | None
-    effective_secondary_entry: _UsageWindowEntry | None
-    secondary_used: float | None
-    secondary_reset: int | None
-
-
-@dataclass(frozen=True, slots=True)
-class CatalogOmissionQuotaAdmission:
-    normalized_model: str
-    canonical_quota_key: str
-    normalized_effective_service_tier: str | None
-
-    def matches(self, *, requested_model: str, service_tier: str | None) -> bool:
-        return (
-            self.normalized_model == _normalize_model_id(requested_model)
-            and self.canonical_quota_key == _gated_limit_name_for_model(requested_model)
-            and self.normalized_effective_service_tier == _effective_model_service_tier(service_tier)
-        )
 
 
 @dataclass
@@ -197,16 +219,11 @@ class AccountSelection:
     resets_at: int | None = None
     lease: AccountLease | None = None
     catalog_omission_quota_admission: CatalogOmissionQuotaAdmission | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _ModelAccountFilterResult:
-    accounts: list[Account]
-    general_model_account_ids: frozenset[str] | None
-    # Tier actually applied to the filter, after dropping tiers the model does
-    # not advertise. Set only when the tier narrowed the pool, so an empty
-    # result can say the tier excluded the accounts rather than the model.
-    applied_service_tier: str | None = None
+    continuity_owner_no_longer_exists: bool = False
+    # ``hard_affinity_saturated`` whose resolved owner is one of the caller's
+    # own ``exclude_account_ids``: the wait a transient owner outage earns
+    # cannot clear this one (``_hard_affinity_owner_excluded_by_caller``).
+    hard_affinity_owner_excluded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,14 +241,12 @@ class _SelectionInputs(SelectionInputsProtocol):
     latest_primary: dict[str, UsageHistory | AdditionalUsageHistory]
     latest_secondary: dict[str, UsageHistory | AdditionalUsageHistory]
     latest_monthly: dict[str, UsageHistory]
-    # Ownership ambiguity is resolved before transient additional-quota,
-    # exclusion, runtime-health, budget, and account-cap filters. Keep that
-    # stronger candidate pool alongside the effective routing pool.
+    # Resolve ownership before transient routing filters; keep that stronger
+    # candidate pool alongside the effective routing pool.
     continuity_owner_candidates: list[Account] | None = None
-    # Sticky-row mutation is authorized by account assignment and security
-    # policy, before model/service-tier eligibility. Keep this separate from
-    # continuity ambiguity: a model-ineligible account can still own the raw
-    # row that this authenticated request is allowed to retire.
+    # Sticky mutation authority precedes model/service-tier eligibility; keep
+    # it separate because a model-ineligible account can still own the raw row
+    # this authenticated request may retire.
     sticky_mutation_authority_account_ids: frozenset[str] | None = None
     quota_planner_settings: PlannerSettings = PlannerSettings()
     runtime_accounts: list[Account] | None = None
@@ -242,6 +257,27 @@ class _SelectionInputs(SelectionInputsProtocol):
     persist_standard_quota_status: bool = True
     routing_policy_override: str | None = None
     quota_admitted_catalog_omission_account_ids: frozenset[str] = frozenset()
+    # C2-3 resilience toggles: resolved once per selection from the dashboard
+    # snapshot passed to ``select_account``; None = inherit the env alias.
+    soft_drain_enabled: bool | None = None
+    standard_latest_primary: dict[str, UsageHistory] | None = None
+    standard_latest_secondary: dict[str, UsageHistory] | None = None
+
+    # Standard quota stays independent of model-specific usage windows.
+    standard_windows: StandardQuotaWindows = field(default_factory=dict)
+    weekly_quota: dict[str, WeeklyQuota] = field(default_factory=dict)
+
+    def weekly_used(self, account_id: str) -> float | None:
+        quota = self.weekly_quota.get(account_id)
+        return quota.used if quota else None
+
+    def with_weekly_quota(
+        self,
+        *,
+        accounts: list[Account],
+        weekly_quota: dict[str, WeeklyQuota],
+    ) -> _SelectionInputs:
+        return replace(self, accounts=accounts, weekly_quota=weekly_quota)
 
     @property
     def effective_continuity_owner_candidates(self) -> list[Account]:
@@ -280,13 +316,36 @@ SelectionInputs = _SelectionInputs
 
 
 class LoadBalancer:
-    def __init__(self, repo_factory: ProxyRepoFactory) -> None:
+    def __init__(
+        self,
+        repo_factory: ProxyRepoFactory,
+        *,
+        encryptor: TokenEncryptor | None = None,
+        clock: Clock = REAL_CLOCK,
+        scheduler: Scheduler = REAL_SCHEDULER,
+    ) -> None:
         self._repo_factory = repo_factory
+        self._encryptor = encryptor or TokenEncryptor()
+        self._clock = clock
+        self._scheduler = scheduler
         self._runtime: dict[str, RuntimeState] = {}
         self._runtime_lock = asyncio.Lock()
         self._account_locks: dict[str, asyncio.Lock] = {}
         self._account_locks_registry_lock = asyncio.Lock()
         self._selection_inputs_cache = get_account_selection_cache()
+        # C2-2 routing/overload: the most recent request-path snapshot; paths
+        # without one (stream error funnel, unkeyed bridge reacquires) reuse it.
+        self._routing_tunables: RoutingTunables | None = None
+
+    def _resolve_routing_tunables(self, routing_tunables: RoutingTunables | None) -> RoutingTunables:
+        if routing_tunables is not None:
+            self._routing_tunables = routing_tunables
+            return routing_tunables
+        return self.current_routing_tunables()
+
+    def current_routing_tunables(self) -> RoutingTunables:
+        """Routing/overload knobs as of the most recent request-path snapshot."""
+        return self._routing_tunables or effective_routing_tunables()
 
     async def release_account_lease(self, lease: AccountLease | None) -> None:
         if lease is None:
@@ -303,6 +362,8 @@ class LoadBalancer:
         concurrency_caps: AccountConcurrencyCaps | None = None,
         api_key_id: str | None = None,
         api_key_stream_fair_share_threshold_pct: int = 0,
+        routing_tunables: RoutingTunables | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease | None:
         """Acquire a lease pinned to one account, or None on a cap denial.
 
@@ -315,8 +376,9 @@ class LoadBalancer:
         distinguish them from the plain cap denial ``None``.
         """
         caps = concurrency_caps or effective_account_concurrency_caps()
+        tunables = self._resolve_routing_tunables(routing_tunables)
         async with self._runtime_lock:
-            self._reclaim_stale_account_leases_locked()
+            self._reclaim_stale_account_leases_locked(routing_tunables=tunables)
             runtime = self._runtime.setdefault(account_id, RuntimeState())
             if kind == "response_create":
                 cap = caps.response_create_limit
@@ -343,6 +405,7 @@ class LoadBalancer:
                 kind=kind,
                 estimated_tokens=estimated_tokens,
                 api_key_id=api_key_id,
+                protected_until=protected_until,
             )
 
     async def account_pressure_snapshot(self, account_id: str) -> tuple[int, int, float]:
@@ -360,15 +423,17 @@ class LoadBalancer:
         estimated_tokens: float,
         record_selection: bool = True,
         api_key_id: str | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease:
         runtime = self._runtime.setdefault(account_id, RuntimeState())
         lease = AccountLease(
             lease_id=uuid4().hex,
             account_id=account_id,
             kind=kind,
-            acquired_at=time.monotonic(),
+            acquired_at=self._clock.monotonic(),
             estimated_tokens=max(0.0, estimated_tokens),
             api_key_id=api_key_id,
+            protected_until=protected_until,
         )
         if runtime.leases is None:
             runtime.leases = {}
@@ -383,7 +448,7 @@ class LoadBalancer:
                 runtime.stream_key_inflight[api_key_id] = runtime.stream_key_inflight.get(api_key_id, 0) + 1
         runtime.leased_tokens += lease.estimated_tokens
         if record_selection:
-            runtime.last_selected_at = time.time()
+            runtime.last_selected_at = self._clock.time()
             runtime.version += 1
         _record_account_lease_acquired(kind)
         _record_account_inflight_leases(account_id, runtime)
@@ -473,23 +538,11 @@ class LoadBalancer:
         redact_sensitive_details: bool = False,
     ) -> bool:
         runtime = self._runtime.get(lease.account_id)
-        if runtime is None or runtime.leases is None:
+        if runtime is None:
             return False
-        current = runtime.leases.pop(lease.lease_id, None)
+        current = apply_lease_release(runtime, lease)
         if current is None:
             return False
-        if current.kind == "response_create":
-            runtime.inflight_response_creates = max(0, runtime.inflight_response_creates - 1)
-        else:
-            runtime.inflight_streams = max(0, runtime.inflight_streams - 1)
-            if current.api_key_id is not None and runtime.stream_key_inflight is not None:
-                remaining = runtime.stream_key_inflight.get(current.api_key_id, 0) - 1
-                if remaining > 0:
-                    runtime.stream_key_inflight[current.api_key_id] = remaining
-                else:
-                    runtime.stream_key_inflight.pop(current.api_key_id, None)
-        runtime.leased_tokens = max(0.0, runtime.leased_tokens - current.estimated_tokens)
-        runtime.version += 1
         _record_account_lease_released(current.kind, reason)
         _record_account_inflight_leases(current.account_id, runtime)
         if reason == "stale":
@@ -498,31 +551,99 @@ class LoadBalancer:
                 "Reclaimed stale account lease account_id=%s kind=%s age_seconds=%.3f",
                 "<redacted>" if redact_sensitive_details else current.account_id,
                 current.kind,
-                time.monotonic() - current.acquired_at,
+                self._clock.monotonic() - current.acquired_at,
             )
         return True
 
     def _reclaim_stale_account_leases_locked(
         self,
         *,
+        routing_tunables: RoutingTunables,
         redact_sensitive_details: bool = False,
     ) -> None:
-        settings = get_settings()
-        now = time.monotonic()
+        settings = with_dashboard_overrides(get_settings())
+        now = self._clock.monotonic()
         for runtime in self._runtime.values():
             if not runtime.leases:
                 continue
-            stale = [
-                lease
-                for lease in runtime.leases.values()
-                if now - lease.acquired_at >= _account_lease_stale_ttl_seconds(lease.kind, settings)
-            ]
-            for lease in stale:
-                self._release_account_lease_locked(
-                    lease,
-                    reason="stale",
-                    redact_sensitive_details=redact_sensitive_details,
-                )
+            for lease in list(runtime.leases.values()):
+                ttl_seconds = account_lease_stale_ttl_seconds(lease.kind, settings, routing_tunables=routing_tunables)
+                if lease.is_stale(now=now, ttl_seconds=ttl_seconds):
+                    self._release_account_lease_locked(
+                        lease,
+                        reason="stale",
+                        redact_sensitive_details=redact_sensitive_details,
+                    )
+
+    def account_runtime_snapshot(self, *, routing_tunables: RoutingTunables) -> dict[str, RuntimeState]:
+        """Runtime as ordinary selection would see it, for observations that must not touch it."""
+        settings = with_dashboard_overrides(get_settings())
+        return detached_runtime_snapshot(
+            self._runtime,
+            now=self._clock.monotonic(),
+            stale_lease_ttl_seconds=lambda kind: account_lease_stale_ttl_seconds(
+                kind, settings, routing_tunables=routing_tunables
+            ),
+        )
+
+    async def _evaluate_weekly_first_selection_inputs(
+        self,
+        selection_inputs: _SelectionInputs,
+        *,
+        discovery: WeeklyQuotaDiscovery,
+        excluded_ids: set[str],
+        required_account_id: str | None,
+        tunables: RoutingTunables,
+        soft_drain_enabled: bool,
+        model: str | None,
+        lease_kind: AccountLeaseKind | None,
+        caps: AccountConcurrencyCaps,
+        stream_reserve_slots: int,
+        traffic_class: TrafficClass,
+    ) -> tuple[_SelectionInputs, bool]:
+        now = self._clock.time()
+        async with self._runtime_lock:
+            runtime_snapshot = self.account_runtime_snapshot(routing_tunables=tunables)
+            probe_states, _ = _build_states(
+                accounts=selection_inputs.accounts,
+                latest_primary=selection_inputs.latest_primary,
+                latest_secondary=selection_inputs.latest_secondary,
+                latest_monthly=selection_inputs.latest_monthly,
+                standard_latest_primary=selection_inputs.standard_latest_primary,
+                standard_latest_secondary=selection_inputs.standard_latest_secondary,
+                runtime=runtime_snapshot,
+                now=now,
+                routing_policy_override=selection_inputs.routing_policy_override,
+                ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
+                encryptor=self._encryptor,
+                routing_tunables=tunables,
+                soft_drain_enabled=soft_drain_enabled,
+                model=model,
+                log_weight_transitions=False,
+            )
+        candidates, weekly_quota = discovery.evaluate(
+            selection_inputs.accounts,
+            effective_standard_windows(
+                accounts=selection_inputs.accounts,
+                standard_windows=selection_inputs.standard_windows,
+                latest_primary=selection_inputs.latest_primary,
+                latest_secondary=selection_inputs.latest_secondary,
+                ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
+            ),
+            monthly_windows=selection_inputs.latest_monthly,
+            excluded_ids=excluded_ids,
+            required_account_id=required_account_id,
+            now_epoch=int(now),
+            states=probe_states,
+            now=now,
+            lease_kind=lease_kind,
+            caps=caps,
+            stream_reserve_slots=stream_reserve_slots,
+            traffic_class=traffic_class,
+        )
+        return replace(selection_inputs, accounts=candidates, weekly_quota=weekly_quota), (
+            discovery.should_refresh_before_selection
+        )
 
     async def select_account(
         self,
@@ -557,6 +678,7 @@ class LoadBalancer:
         secondary_budget_threshold_pct: float = 100.0,
         routing_costs_by_account_id: RoutingCostsByAccount | None = None,
         lease_kind: AccountLeaseKind | None = None,
+        lease_protected_until: float | None = None,
         estimated_lease_tokens: float = 0.0,
         stream_reserve_slots: int = 0,
         traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
@@ -565,22 +687,51 @@ class LoadBalancer:
         allow_usage_exhaustion_error: bool = True,
         api_key_id: str | None = None,
         api_key_stream_fair_share_threshold_pct: int = 0,
+        routing_tunables: RoutingTunables | None = None,
+        dashboard_settings: object | None = None,
     ) -> AccountSelection:
         if (required_account_is_ownership_constraint or required_continuity_owner) and required_account_id is None:
             raise ValueError("required account ownership flags require required_account_id")
+        # C2-2 routing/overload: resolved once, threaded through every lock section below.
+        tunables = self._resolve_routing_tunables(routing_tunables)
 
         excluded_ids = set(exclude_account_ids or ())
         scoped_account_ids = None if account_ids is None else set(account_ids)
+        hard_affinity_owner_excluded = False
         owner_restricted_selection = required_account_is_ownership_constraint or required_continuity_owner
         sticky_selection_may_resolve_owner = sticky_key is not None and sticky_kind == StickySessionKind.CODEX_SESSION
+        # C2-3 resilience toggles: resolved from the caller's dashboard snapshot
+        # (the same one that produced ``concurrency_caps``), never re-read here.
+        resilience = resolve_resilience_toggles(dashboard_settings)
+        caps = concurrency_caps or effective_account_concurrency_caps()
+        owner_lookups = await lookup_initial_sticky_owners(
+            self._repo_factory,
+            sticky_key=sticky_key,
+            sticky_kind=sticky_kind,
+            sticky_source=sticky_source,
+            sticky_max_age_seconds=sticky_max_age_seconds,
+            legacy_sticky_key=legacy_sticky_key,
+            legacy_continuity_source=legacy_continuity_source,
+            sticky_seed_key=sticky_seed_key,
+            sticky_seed_kind=sticky_seed_kind,
+            required_account_id=required_account_id,
+        )
+        legacy_existing_account_id = owner_lookups.legacy_existing_account_id
+        legacy_abandoned_account_id = owner_lookups.legacy_abandoned_account_id
+        sticky_seed_account_id = owner_lookups.sticky_seed_account_id
+        initial_sticky_owner_lookup = owner_lookups.initial_sticky_owner_lookup
 
-        async def load_selection_inputs() -> _SelectionInputs:
+        weekly_quota_discovery = WeeklyQuotaDiscovery(scheduler=self._scheduler)
+
+        async def load_unresolved_selection_inputs() -> _SelectionInputs:
+            weekly_quota_discovery.reset_candidates()
             selection_inputs = await self._load_selection_inputs(
                 model=model,
                 service_tier=service_tier,
                 additional_limit_name=additional_limit_name,
                 account_ids=scoped_account_ids,
             )
+            apply_local_routing_quarantine(excluded_ids, selection_inputs.accounts)
             if require_security_work_authorized:
                 # Ownership scope and routing availability are separate. Even
                 # an already-empty routing pool must have its owner candidates
@@ -620,25 +771,42 @@ class LoadBalancer:
                         error_message="No accounts marked as authorized for security work",
                         error_code="no_security_work_authorized_accounts",
                     )
-                selection_inputs = _SelectionInputs(
+                selection_inputs = replace(
+                    selection_inputs,
                     accounts=authorized_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
                     continuity_owner_candidates=authorized_owner_candidates,
                     sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
                 )
+            if routing_strategy == "weekly_first" and selection_inputs.accounts:
+                hard_sticky_owner_id = resolved_hard_sticky_owner_id(
+                    sticky_key=sticky_key,
+                    sticky_kind=sticky_kind,
+                    sticky_source=sticky_source,
+                    legacy_sticky_key=legacy_sticky_key,
+                    legacy_existing_account_id=legacy_existing_account_id,
+                    initial_sticky_owner_lookup=initial_sticky_owner_lookup,
+                    abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
+                    selection_inputs=selection_inputs,
+                )
+                selection_inputs, should_refresh = await self._evaluate_weekly_first_selection_inputs(
+                    selection_inputs,
+                    discovery=weekly_quota_discovery,
+                    excluded_ids=excluded_ids,
+                    required_account_id=required_account_id or hard_sticky_owner_id,
+                    tunables=tunables,
+                    soft_drain_enabled=resilience.soft_drain_enabled,
+                    model=model,
+                    lease_kind=lease_kind,
+                    caps=caps,
+                    stream_reserve_slots=stream_reserve_slots,
+                    traffic_class=traffic_class,
+                )
+                if should_refresh and await weekly_quota_discovery.refresh():
+                    return await load_unresolved_selection_inputs()
+                if not selection_inputs.accounts:
+                    return replace(
+                        selection_inputs, error_message="No confirmed subscription quota or eligible purchased credits"
+                    )
             if excluded_ids and selection_inputs.accounts:
                 filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
                 if require_security_work_authorized and not filtered_accounts:
@@ -656,26 +824,11 @@ class LoadBalancer:
                         error_message="No accounts marked as authorized for security work",
                         error_code="no_security_work_authorized_accounts",
                     )
-                selection_inputs = _SelectionInputs(
+                selection_inputs = replace(
+                    selection_inputs,
                     accounts=filtered_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
                     continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                    sticky_mutation_authority_account_ids=(
-                        selection_inputs.effective_sticky_mutation_authority_account_ids
-                    ),
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
+                    sticky_mutation_authority_account_ids=selection_inputs.effective_sticky_mutation_authority_account_ids,
                 )
             if required_continuity_owner:
                 assert required_account_id is not None
@@ -695,9 +848,13 @@ class LoadBalancer:
                     )
             return selection_inputs
 
+        async def load_selection_inputs() -> _SelectionInputs:
+            # Applied after exclusion/security filtering and on every reload,
+            # so retries and filtered pools keep the dashboard soft-drain value.
+            return replace(await load_unresolved_selection_inputs(), soft_drain_enabled=resilience.soft_drain_enabled)
+
         selection_inputs = await load_selection_inputs()
-        caps = concurrency_caps or effective_account_concurrency_caps()
-        circuit_breaker_open = _is_upstream_circuit_breaker_open()
+        circuit_breaker_open = _is_upstream_circuit_breaker_open(resilience.circuit_breaker_enabled)
         if circuit_breaker_open:
             set_degraded("upstream circuit breaker is open")
         elif (
@@ -715,6 +872,17 @@ class LoadBalancer:
                 account=None,
                 error_message=selection_inputs.error_message,
                 error_code=selection_inputs.error_code,
+                continuity_owner_no_longer_exists=selection_inputs.error_code == CONTINUITY_OWNER_UNAVAILABLE,
+            )
+
+        if owner_lookups.legacy_owner_conflict:
+            # The required owner came from a file/response/bridge index,
+            # while the raw row may be legacy turn-state ownership. Neither
+            # source can be discarded or rewritten to resolve a conflict.
+            return AccountSelection(
+                account=None,
+                error_message="Account-owned continuity sources conflict; retry the logical turn",
+                error_code="continuity_owner_conflict",
             )
 
         selected_snapshot: Account | None = None
@@ -722,79 +890,6 @@ class LoadBalancer:
         selected_lease: AccountLease | None = None
         selection_error_code: str | None = None
         selection_resets_at: int | None = None
-        legacy_existing_account_id: str | None = None
-        legacy_abandoned_account_id: str | None = None
-        sticky_seed_account_id: str | None = None
-        initial_sticky_owner_lookup: StickyOwnerLookup | None = None
-        needs_owner_lookups = (
-            legacy_sticky_key is not None
-            or (sticky_seed_key is not None and sticky_seed_kind is not None)
-            or (sticky_key is not None and sticky_kind is not None)
-        )
-        if needs_owner_lookups:
-            # One shared session serves the legacy/seed/first-sticky owner
-            # lookups. The SELECTs stay separate on purpose so the per-source
-            # predicate semantics of get_account_id_and_abandonment (tombstone
-            # visibility, max_age handling) are untouched; the saving is the
-            # 2-3 extra pool checkouts + session create/teardown lifecycles
-            # per request. Each later source still starts a fresh read
-            # transaction (release_read_snapshot): on SQLite/WAL the shared
-            # session would otherwise pin one snapshot at the first SELECT
-            # and hide a hard sticky or seed owner committed concurrently
-            # between the reads, letting selection overwrite that mapping.
-            async with self._repo_factory() as repos:
-                owner_snapshot_pinned = False
-                if legacy_sticky_key is not None:
-                    legacy_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
-                        legacy_sticky_key,
-                        kind=StickySessionKind.CODEX_SESSION,
-                        # Raw rows may be historical turn-state ownership. The
-                        # bounded thread TTL must never age out that hard evidence.
-                        max_age_seconds=None,
-                        # Process-session raw text is session_header even when
-                        # request locality is thread_header. Thread-only raw keys
-                        # keep thread_header so a session_header tombstone cannot
-                        # hide a distinct thread owner.
-                        continuity_source=legacy_continuity_source or "session_header",
-                    )
-                    legacy_existing_account_id = legacy_owner_lookup.account_id
-                    abandoned_account_id = legacy_owner_lookup.abandoned_account_id
-                    if legacy_owner_lookup.continuity_abandoned is True and isinstance(abandoned_account_id, str):
-                        legacy_abandoned_account_id = abandoned_account_id
-                    if required_account_id is not None and (
-                        legacy_existing_account_id is not None and legacy_existing_account_id != required_account_id
-                    ):
-                        # The required owner came from a file/response/bridge index,
-                        # while the raw row may be legacy turn-state ownership. Neither
-                        # source can be discarded or rewritten to resolve a conflict.
-                        return AccountSelection(
-                            account=None,
-                            error_message="Account-owned continuity sources conflict; retry the logical turn",
-                            error_code="continuity_owner_conflict",
-                        )
-                    owner_snapshot_pinned = True
-                if sticky_seed_key is not None and sticky_seed_kind is not None:
-                    if owner_snapshot_pinned:
-                        await repos.sticky_sessions.release_read_snapshot()
-                    sticky_seed_account_id = await repos.sticky_sessions.get_account_id(
-                        sticky_seed_key,
-                        kind=sticky_seed_kind,
-                    )
-                    owner_snapshot_pinned = True
-                if sticky_key is not None and sticky_kind is not None:
-                    if owner_snapshot_pinned:
-                        await repos.sticky_sessions.release_read_snapshot()
-                    # First-iteration owner read for run_sticky_selection_path,
-                    # hoisted here so it shares this session. The selection
-                    # loop consumes it exactly once; every retry (including
-                    # post-reset attempts) still re-reads fresh ownership
-                    # evidence through its own repo bundle.
-                    initial_sticky_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
-                        sticky_key,
-                        kind=sticky_kind,
-                        max_age_seconds=sticky_max_age_seconds,
-                        continuity_source=sticky_source,
-                    )
         # Resolve uniqueness from the model/API-key/security-scoped pool before
         # runtime health, budget, or cap filtering. Transient pressure cannot
         # prove that another candidate does not own an upstream conversation.
@@ -819,32 +914,44 @@ class LoadBalancer:
                 error_code=selection_inputs.error_code,
             )
         if sticky_key is None:
-            unbound_outcome = await run_unbound_selection_path(
-                self,
-                request=UnboundSelectionRequest(
-                    prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
-                    prefer_earlier_reset_window=prefer_earlier_reset_window,
-                    routing_strategy=routing_strategy,
-                    relative_availability_power=relative_availability_power,
-                    relative_availability_top_k=relative_availability_top_k,
-                    required_account_id=required_account_id,
-                    budget_threshold_pct=budget_threshold_pct,
-                    secondary_budget_threshold_pct=secondary_budget_threshold_pct,
-                    routing_costs_by_account_id=routing_costs_by_account_id,
-                    lease_kind=lease_kind,
-                    estimated_lease_tokens=estimated_lease_tokens,
-                    stream_reserve_slots=stream_reserve_slots,
-                    traffic_class=traffic_class,
-                    concurrency_caps=caps,
-                    redact_sensitive_details=redact_sensitive_details,
-                    api_key_id=api_key_id,
-                    api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
-                    selection_inputs=selection_inputs,
-                    reload_inputs=load_selection_inputs,
-                    record_account_cap_rejection=_record_account_cap_rejection,
-                    allow_usage_exhaustion_error=allow_usage_exhaustion_error,
-                ),
+            unbound_request = UnboundSelectionRequest(
+                prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
+                prefer_earlier_reset_window=prefer_earlier_reset_window,
+                routing_strategy=routing_strategy,
+                relative_availability_power=relative_availability_power,
+                relative_availability_top_k=relative_availability_top_k,
+                required_account_id=required_account_id,
+                owner_restricted_selection=owner_restricted_selection,
+                require_unambiguous_account=require_unambiguous_account,
+                budget_threshold_pct=budget_threshold_pct,
+                secondary_budget_threshold_pct=secondary_budget_threshold_pct,
+                routing_costs_by_account_id=routing_costs_by_account_id,
+                lease_kind=lease_kind,
+                lease_protected_until=lease_protected_until,
+                estimated_lease_tokens=estimated_lease_tokens,
+                stream_reserve_slots=stream_reserve_slots,
+                traffic_class=traffic_class,
+                concurrency_caps=caps,
+                redact_sensitive_details=redact_sensitive_details,
+                routing_tunables=tunables,
+                api_key_id=api_key_id,
+                api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
+                model=model,
+                selection_inputs=selection_inputs,
+                reload_inputs=load_selection_inputs,
+                record_account_cap_rejection=_record_account_cap_rejection,
+                allow_usage_exhaustion_error=allow_usage_exhaustion_error,
             )
+            unbound_outcome = await run_unbound_selection_path(self, request=unbound_request)
+            if (
+                unbound_outcome.error_code == "account_stream_cap"
+                and legacy_existing_account_id is None
+                and await weekly_quota_discovery.refresh()
+            ):
+                unbound_outcome = await run_unbound_selection_path(
+                    self,
+                    request=replace(unbound_request, selection_inputs=await load_selection_inputs()),
+                )
             selection_inputs = unbound_outcome.selection_inputs
             selected_snapshot = unbound_outcome.selected_snapshot
             selected_lease = unbound_outcome.selected_lease
@@ -879,53 +986,68 @@ class LoadBalancer:
                     selected_lease = None
                     raise
         else:
-            sticky_outcome = await run_sticky_selection_path(
-                self,
-                request=StickySelectionRequest(
-                    sticky_key=sticky_key,
-                    sticky_kind=sticky_kind,
-                    reallocate_sticky=reallocate_sticky,
-                    sticky_source=sticky_source,
-                    legacy_sticky_key=legacy_sticky_key,
-                    legacy_existing_account_id=legacy_existing_account_id,
-                    legacy_abandoned_account_id=legacy_abandoned_account_id,
-                    sticky_seed_key=sticky_seed_key,
-                    sticky_seed_kind=sticky_seed_kind,
-                    sticky_seed_account_id=sticky_seed_account_id,
-                    spill_bare_session_on_account_cap=spill_bare_session_on_account_cap,
-                    abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
-                    require_unambiguous_account=require_unambiguous_account,
-                    sticky_max_age_seconds=sticky_max_age_seconds,
-                    prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
-                    prefer_earlier_reset_window=prefer_earlier_reset_window,
-                    routing_strategy=routing_strategy,
-                    relative_availability_power=relative_availability_power,
-                    relative_availability_top_k=relative_availability_top_k,
-                    required_account_id=required_account_id,
-                    budget_threshold_pct=budget_threshold_pct,
-                    secondary_budget_threshold_pct=secondary_budget_threshold_pct,
-                    routing_costs_by_account_id=routing_costs_by_account_id,
-                    lease_kind=lease_kind,
-                    estimated_lease_tokens=estimated_lease_tokens,
-                    stream_reserve_slots=stream_reserve_slots,
-                    traffic_class=traffic_class,
-                    concurrency_caps=caps,
-                    redact_sensitive_details=redact_sensitive_details,
-                    api_key_id=api_key_id,
-                    api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
-                    selection_inputs=selection_inputs,
-                    reload_inputs=load_selection_inputs,
-                    record_account_cap_rejection=_record_account_cap_rejection,
-                    allow_usage_exhaustion_error=allow_usage_exhaustion_error,
-                    initial_sticky_owner_lookup=initial_sticky_owner_lookup,
-                ),
+            sticky_request = StickySelectionRequest(
+                routing_tunables=tunables,
+                sticky_key=sticky_key,
+                sticky_kind=sticky_kind,
+                reallocate_sticky=reallocate_sticky,
+                sticky_source=sticky_source,
+                legacy_sticky_key=legacy_sticky_key,
+                legacy_existing_account_id=legacy_existing_account_id,
+                legacy_abandoned_account_id=legacy_abandoned_account_id,
+                sticky_seed_key=sticky_seed_key,
+                sticky_seed_kind=sticky_seed_kind,
+                sticky_seed_account_id=sticky_seed_account_id,
+                spill_bare_session_on_account_cap=spill_bare_session_on_account_cap,
+                abandon_unavailable_legacy_owner=abandon_unavailable_legacy_owner,
+                require_unambiguous_account=require_unambiguous_account,
+                sticky_max_age_seconds=sticky_max_age_seconds,
+                prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
+                prefer_earlier_reset_window=prefer_earlier_reset_window,
+                routing_strategy=routing_strategy,
+                relative_availability_power=relative_availability_power,
+                relative_availability_top_k=relative_availability_top_k,
+                required_account_id=required_account_id,
+                owner_restricted_selection=owner_restricted_selection,
+                budget_threshold_pct=budget_threshold_pct,
+                secondary_budget_threshold_pct=secondary_budget_threshold_pct,
+                routing_costs_by_account_id=routing_costs_by_account_id,
+                lease_kind=lease_kind,
+                lease_protected_until=lease_protected_until,
+                estimated_lease_tokens=estimated_lease_tokens,
+                stream_reserve_slots=stream_reserve_slots,
+                traffic_class=traffic_class,
+                concurrency_caps=caps,
+                redact_sensitive_details=redact_sensitive_details,
+                api_key_id=api_key_id,
+                api_key_stream_fair_share_threshold_pct=api_key_stream_fair_share_threshold_pct,
+                exclude_account_ids=frozenset(excluded_ids),
+                model=model,
+                selection_inputs=selection_inputs,
+                reload_inputs=load_selection_inputs,
+                record_account_cap_rejection=_record_account_cap_rejection,
+                allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+                initial_sticky_owner_lookup=initial_sticky_owner_lookup,
             )
+            sticky_outcome = await run_sticky_selection_path(self, request=sticky_request)
+            if (
+                sticky_outcome.error_code == "account_stream_cap"
+                and not sticky_outcome.hard_affinity_bound
+                and await weekly_quota_discovery.refresh()
+            ):
+                sticky_outcome = await run_sticky_selection_path(
+                    self,
+                    request=replace(
+                        sticky_request, selection_inputs=await load_selection_inputs(), initial_sticky_owner_lookup=None
+                    ),
+                )
             selection_inputs = sticky_outcome.selection_inputs
             selected_snapshot = sticky_outcome.selected_snapshot
             selected_lease = sticky_outcome.selected_lease
             error_message = sticky_outcome.error_message
             selection_error_code = sticky_outcome.error_code
             selection_resets_at = sticky_outcome.resets_at
+            hard_affinity_owner_excluded = sticky_outcome.hard_affinity_owner_excluded
             if sticky_outcome.disposition == "direct_error":
                 return AccountSelection(
                     account=None,
@@ -955,7 +1077,7 @@ class LoadBalancer:
                     error_message=error_message,
                     error_code=OPPORTUNISTIC_BURN_WINDOW_CLOSED,
                 )
-            if required_continuity_owner and selection_error_code in (None, "hard_affinity_saturated"):
+            if required_continuity_owner and selection_error_code is None:
                 selection_error_code = CONTINUITY_OWNER_UNAVAILABLE
             if traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC and error_message and selection_error_code is None:
                 return AccountSelection(
@@ -977,6 +1099,7 @@ class LoadBalancer:
                 error_message=error_message,
                 error_code=selection_error_code,
                 resets_at=selection_resets_at,
+                hard_affinity_owner_excluded=hard_affinity_owner_excluded,
             )
         if not circuit_breaker_open:
             set_normal()
@@ -1015,10 +1138,11 @@ class LoadBalancer:
         traffic_class: TrafficClass,
         routing_costs_by_account_id: RoutingCostsByAccount | None,
     ) -> ProbeReservation | None:
-        if routing_strategy in ("sequential_drain", "reset_drain", "single_account"):
+        if routing_strategy in ("sequential_drain", "reset_drain", "single_account", "weekly_first"):
             return None
         result = select_account(
             states,
+            now=self._clock.time(),
             prefer_earlier_reset=prefer_earlier_reset,
             prefer_earlier_reset_window=prefer_earlier_reset_window,
             routing_strategy=routing_strategy,
@@ -1042,7 +1166,7 @@ class LoadBalancer:
         # This is not a health observation, so it must not advance ``version``
         # and invalidate an operator Force Probe that is loading usage.
         previous_last_selected_at = runtime.last_selected_at
-        reserved_at = time.time()
+        reserved_at = self._clock.time()
         runtime.last_selected_at = reserved_at
         return ProbeReservation(
             account_id=result.account.account_id,
@@ -1081,7 +1205,7 @@ class LoadBalancer:
         # Only a selection that survived sticky persistence and final local
         # admission consumes the quiet interval. Unlike reserve/release, this
         # committed observation must invalidate older Force Probe settlement.
-        runtime.last_selected_at = time.time()
+        runtime.last_selected_at = self._clock.time()
         runtime.version += 1
         runtime.health_version += 1
         return True
@@ -1187,7 +1311,7 @@ class LoadBalancer:
             else:
                 # Administrative/runtime status affects routability, not who
                 # may own account-scoped upstream state. Capture this pool
-                # before PAUSED/REAUTH_REQUIRED/etc. can manufacture uniqueness.
+                # before PAUSED/DEACTIVATED/etc. can manufacture uniqueness.
                 continuity_owner_candidates = scoped_accounts
             if model and not accounts:
                 if not all_accounts:
@@ -1261,8 +1385,9 @@ class LoadBalancer:
                 return selection_inputs
 
             if effective_limit_name:
+                additional_quota_candidates = accounts
                 additional_filter = await self._filter_accounts_for_additional_limit(
-                    accounts,
+                    additional_quota_candidates,
                     model=model,
                     limit_name=effective_limit_name,
                     explicit_limit=additional_limit_name is not None,
@@ -1270,7 +1395,13 @@ class LoadBalancer:
                     require_fresh_evidence_account_ids=model_catalog_omitted_account_ids,
                 )
                 accounts = additional_filter.accounts
-                if not accounts:
+                if not accounts and all_accounts_require_reauthentication(
+                    additional_quota_candidates,
+                    self._encryptor,
+                    now=self._clock.time(),
+                ):
+                    accounts = additional_quota_candidates
+                elif not accounts:
                     selection_inputs = _SelectionInputs(
                         accounts=[],
                         latest_primary={},
@@ -1347,15 +1478,20 @@ class LoadBalancer:
             )
             selection_inputs = _SelectionInputs(
                 accounts=[_clone_account(account) for account in accounts],
-                latest_primary={
-                    account_id: _clone_usage_history(entry) for account_id, entry in latest_primary.items()
+                standard_windows={
+                    account.id: (
+                        clone_row(standard_latest_primary[account.id])
+                        if account.id in standard_latest_primary
+                        else None,
+                        clone_row(standard_latest_secondary[account.id])
+                        if account.id in standard_latest_secondary
+                        else None,
+                    )
+                    for account in accounts
                 },
-                latest_secondary={
-                    account_id: _clone_usage_history(entry) for account_id, entry in latest_secondary.items()
-                },
-                latest_monthly={
-                    account_id: _clone_standard_usage_history(entry) for account_id, entry in latest_monthly.items()
-                },
+                latest_primary={account_id: clone_row(entry) for account_id, entry in latest_primary.items()},
+                latest_secondary={account_id: clone_row(entry) for account_id, entry in latest_secondary.items()},
+                latest_monthly={account_id: clone_row(entry) for account_id, entry in latest_monthly.items()},
                 continuity_owner_candidates=[_clone_account(account) for account in continuity_owner_candidates],
                 sticky_mutation_authority_account_ids=sticky_mutation_authority_account_ids,
                 quota_planner_settings=quota_planner_settings,
@@ -1365,6 +1501,12 @@ class LoadBalancer:
                 persist_standard_quota_status=True,
                 routing_policy_override=routing_policy_override,
                 quota_admitted_catalog_omission_account_ids=quota_admitted_catalog_omission_account_ids,
+                standard_latest_primary=quota_recovery.clone_usage_map(
+                    standard_latest_primary, account_ids=ignore_standard_quota_account_ids
+                ),
+                standard_latest_secondary=quota_recovery.clone_usage_map(
+                    standard_latest_secondary, account_ids=ignore_standard_quota_account_ids
+                ),
             )
             await self._selection_inputs_cache.set(
                 _clone_selection_inputs(selection_inputs), key=cache_key, generation=load_generation
@@ -1384,83 +1526,39 @@ class LoadBalancer:
         lease_kind: AccountLeaseKind | None = None,
         concurrency_caps: AccountConcurrencyCaps | None = None,
         stream_reserve_slots: int = 0,
+        service_tier: str | None = None,
+        observe_only: bool = False,
+        routing_tunables: RoutingTunables | None = None,
+        dashboard_settings: object | None = None,
     ) -> AccountSelection:
-        selection_inputs = await self._load_selection_inputs(
-            model=model,
-            account_ids=account_ids,
-        )
-        if selection_inputs.error_code is not None and not selection_inputs.accounts:
-            return AccountSelection(
-                account=None,
-                error_message=selection_inputs.error_message,
-                error_code=selection_inputs.error_code,
-            )
-        caps = concurrency_caps or effective_account_concurrency_caps()
-        async with self._runtime_lock:
-            self._reclaim_stale_account_leases_locked()
-            self._prune_runtime(selection_inputs.runtime_accounts or selection_inputs.accounts)
-            states, account_map = _build_states(
-                accounts=selection_inputs.accounts,
-                latest_primary=selection_inputs.latest_primary,
-                latest_secondary=selection_inputs.latest_secondary,
-                latest_monthly=selection_inputs.latest_monthly,
-                runtime=self._runtime,
-                routing_policy_override=selection_inputs.routing_policy_override,
-                ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-            )
-            selection_states = _filter_states_for_account_caps(
-                states,
+        outcome = await run_opportunistic_admission(
+            self,
+            request=OpportunisticAdmissionRequest(
+                model=model,
+                service_tier=service_tier,
+                account_ids=account_ids,
+                prefer_earlier_reset_accounts=prefer_earlier_reset_accounts,
+                prefer_earlier_reset_window=prefer_earlier_reset_window,
+                routing_strategy=routing_strategy,
+                budget_threshold_pct=budget_threshold_pct,
+                secondary_budget_threshold_pct=secondary_budget_threshold_pct,
                 lease_kind=lease_kind,
-                caps=caps,
+                concurrency_caps=concurrency_caps or effective_account_concurrency_caps(),
                 stream_reserve_slots=stream_reserve_slots,
-            )
-            if not selection_states and states:
-                logger.warning(
-                    "Account cap exhausted during opportunistic admission lease_kind=%s reason=%s candidates=%s",
-                    lease_kind,
-                    _account_cap_error_code(lease_kind),
-                    len(states),
-                )
-                _record_account_cap_rejection(lease_kind)
-                return AccountSelection(
-                    account=None,
-                    error_message="opportunistic burn window closed: no account capacity available",
-                    error_code=OPPORTUNISTIC_BURN_WINDOW_CLOSED,
-                )
-        result = _select_account_preferring_budget_safe(
-            selection_states,
-            prefer_earlier_reset=prefer_earlier_reset_accounts,
-            prefer_earlier_reset_window=prefer_earlier_reset_window,
-            routing_strategy=routing_strategy,
-            budget_threshold_pct=budget_threshold_pct,
-            secondary_budget_threshold_pct=secondary_budget_threshold_pct,
-            apply_secondary_budget_threshold=True,
-            deterministic_probe=True,
-            traffic_class=TRAFFIC_CLASS_OPPORTUNISTIC,
-            ignore_standard_quota=False,
-            usage_exhaustion_states=states,
+                record_account_cap_rejection=_record_account_cap_rejection,
+                build_states=_build_states,
+                routing_tunables=self._resolve_routing_tunables(routing_tunables),
+                observe_only=observe_only,
+                # C2-3 resilience toggles: from the caller's dashboard snapshot.
+                soft_drain_enabled=resolve_resilience_toggles(dashboard_settings).soft_drain_enabled,
+            ),
         )
-        if result.account is None:
-            if result.error_code == USAGE_LIMIT_REACHED:
-                return AccountSelection(
-                    account=None,
-                    error_message=result.error_message,
-                    error_code=result.error_code,
-                    resets_at=result.resets_at,
-                )
-            return AccountSelection(
-                account=None,
-                error_message=result.error_message,
-                error_code=OPPORTUNISTIC_BURN_WINDOW_CLOSED,
-            )
-        account = account_map.get(result.account.account_id)
-        if account is None:
-            return AccountSelection(
-                account=None,
-                error_message=result.error_message or "opportunistic burn window closed: no account available",
-                error_code=OPPORTUNISTIC_BURN_WINDOW_CLOSED,
-            )
-        return AccountSelection(account=_clone_account(account), error_message=None, error_code=None)
+        return AccountSelection(
+            account=outcome.account,
+            error_message=outcome.error_message,
+            error_code=outcome.error_code,
+            resets_at=outcome.resets_at,
+        )
 
     async def _filter_accounts_for_additional_limit(
         self,
@@ -1475,7 +1573,7 @@ class LoadBalancer:
         if not accounts:
             return _AdditionalLimitFilterResult(accounts=[], latest_primary={}, latest_secondary={})
 
-        fresh_since = _additional_usage_fresh_since()
+        fresh_since = _additional_usage_fresh_since(to_utc_naive(self._clock.now()))
         account_ids = [account.id for account in accounts]
         latest_primary = await _latest_additional_by_key(
             repos.additional_usage,
@@ -1509,6 +1607,7 @@ class LoadBalancer:
         eligible_accounts: list[Account] = []
         blocked_by_data = False
         blocked_by_exhaustion = False
+        now = self._clock.time()
         for account in accounts:
             eligibility = _additional_quota_eligibility(
                 account_id=account.id,
@@ -1520,6 +1619,7 @@ class LoadBalancer:
                 latest_secondary=latest_secondary,
                 fresh_primary=fresh_primary,
                 fresh_secondary=fresh_secondary,
+                now=now,
             )
             if eligibility == "eligible":
                 eligible_accounts.append(account)
@@ -1597,25 +1697,19 @@ class LoadBalancer:
         *,
         required_account_id: str | None,
         redact_sensitive_details: bool,
+        routing_tunables: RoutingTunables,
+        soft_drain_enabled: bool | None = None,
+        model: str | None = None,
     ) -> tuple[list[AccountState], dict[str, Account]]:
-        self._reclaim_stale_account_leases_locked(
+        return prepare_selection_states(
+            self,
+            selection_inputs,
+            build_states=_build_states,
+            required_account_id=required_account_id,
             redact_sensitive_details=redact_sensitive_details,
-        )
-        self._prune_runtime(selection_inputs.runtime_accounts or selection_inputs.accounts)
-        states, account_map = _build_states(
-            accounts=selection_inputs.accounts,
-            latest_primary=selection_inputs.latest_primary,
-            latest_secondary=selection_inputs.latest_secondary,
-            latest_monthly=selection_inputs.latest_monthly,
-            runtime=self._runtime,
-            routing_policy_override=selection_inputs.routing_policy_override,
-            ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-        )
-        if required_account_id is None:
-            return states, account_map
-        return (
-            [state for state in states if state.account_id == required_account_id],
-            {account_id: account for account_id, account in account_map.items() if account_id == required_account_id},
+            routing_tunables=routing_tunables,
+            soft_drain_enabled=soft_drain_enabled,
+            model=model,
         )
 
     async def _get_account_lock(self, account_id: str) -> asyncio.Lock:
@@ -1629,23 +1723,6 @@ class LoadBalancer:
                 self._account_locks[account_id] = lock
             return lock
 
-    async def _sync_runtime_state_for_account(
-        self,
-        account: Account,
-        state: AccountState,
-        *,
-        selected: bool = False,
-        expected_version: int | None = None,
-    ) -> bool:
-        lock = await self._get_account_lock(account.id)
-        async with lock:
-            return self._sync_runtime_state(
-                account,
-                state,
-                selected=selected,
-                expected_version=expected_version,
-            )
-
     async def _select_with_stickiness(
         self,
         *,
@@ -1654,6 +1731,7 @@ class LoadBalancer:
         sticky_key: str | None,
         sticky_kind: StickySessionKind | None,
         reallocate_sticky: bool,
+        require_unambiguous_account: bool = False,
         sticky_max_age_seconds: int | None,
         budget_threshold_pct: float = 95.0,
         secondary_budget_threshold_pct: float = 100.0,
@@ -1667,11 +1745,14 @@ class LoadBalancer:
         sticky_existing_account_id: str | None | object = _STICKY_EXISTING_UNSET,
         initial_preferred_account_id: str | None = None,
         preserve_existing_mapping_on_fallback: bool = False,
+        preserve_reason_request_local: bool = False,
         traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
         ignore_standard_quota: bool = False,
         allow_usage_exhaustion_error: bool = True,
         usage_exhaustion_states: Iterable[AccountState] | None = None,
         sticky_refresh_skip_deadline: datetime | None = None,
+        hard_owner_pool: bool = False,
+        redact_sensitive_details: bool = False,
     ) -> _StickySelectionOutcome:
         return await _run_select_with_stickiness(
             states=states,
@@ -1679,6 +1760,7 @@ class LoadBalancer:
             sticky_key=sticky_key,
             sticky_kind=sticky_kind,
             reallocate_sticky=reallocate_sticky,
+            require_unambiguous_account=require_unambiguous_account,
             sticky_max_age_seconds=sticky_max_age_seconds,
             budget_threshold_pct=budget_threshold_pct,
             secondary_budget_threshold_pct=secondary_budget_threshold_pct,
@@ -1692,49 +1774,59 @@ class LoadBalancer:
             sticky_existing_account_id=sticky_existing_account_id,
             initial_preferred_account_id=initial_preferred_account_id,
             preserve_existing_mapping_on_fallback=preserve_existing_mapping_on_fallback,
+            preserve_reason_request_local=preserve_reason_request_local,
             traffic_class=traffic_class,
             ignore_standard_quota=ignore_standard_quota,
             allow_usage_exhaustion_error=allow_usage_exhaustion_error,
             usage_exhaustion_states=usage_exhaustion_states,
             sticky_refresh_skip_deadline=sticky_refresh_skip_deadline,
+            hard_owner_pool=hard_owner_pool,
+            overload_backoff_runtime=self._runtime,
+            clock=self._clock,
+            redact_sensitive_details=redact_sensitive_details,
         )
 
     _persist_sticky_mutation = staticmethod(_persist_sticky_mutation)
     _restore_sticky_mutation = staticmethod(_restore_sticky_mutation)
 
-    async def mark_rate_limit(self, account: Account, error: UpstreamError) -> None:
+    async def _mark_quota_hold(
+        self,
+        account: Account,
+        error: UpstreamError,
+        *,
+        additional_limit_name: str | None,
+        rate_limited: bool,
+    ) -> None:
         lock = await self._get_account_lock(account.id)
         async with lock:
             state = self._state_for(account)
-            handle_rate_limit(state, error)
-            self._sync_runtime_state(account, state)
-            async with self._repo_factory() as repos:
-                await self._persist_state(repos.accounts, account, state)
+            if rate_limited:
+                quota_recovery.preserve_non_quota_error(self._runtime[account.id], state)
+                handle_rate_limit(state, error)
+            else:
+                handle_quota_exceeded(state, error)
+            hold_pool = quota_recovery.quota_pool_for_limit_name(additional_limit_name)
+            self._sync_runtime_state(account, state, quota_hold_pool=hold_pool)
+            if rate_limited:
+                self._runtime[account.id].quota_error_count += 1
+            if additional_limit_name is None:
+                async with self._repo_factory() as repos:
+                    await self._persist_state(repos.accounts, account, state)
             self._selection_inputs_cache.invalidate()
 
-    async def mark_quota_exceeded(self, account: Account, error: UpstreamError) -> None:
-        lock = await self._get_account_lock(account.id)
-        async with lock:
-            state = self._state_for(account)
-            handle_quota_exceeded(state, error)
-            self._sync_runtime_state(account, state)
-            async with self._repo_factory() as repos:
-                await self._persist_state(repos.accounts, account, state)
-            self._selection_inputs_cache.invalidate()
+    async def mark_rate_limit(
+        self, account: Account, error: UpstreamError, *, additional_limit_name: str | None = None
+    ) -> None:
+        await self._mark_quota_hold(account, error, additional_limit_name=additional_limit_name, rate_limited=True)
+
+    async def mark_quota_exceeded(
+        self, account: Account, error: UpstreamError, *, additional_limit_name: str | None = None
+    ) -> None:
+        await self._mark_quota_hold(account, error, additional_limit_name=additional_limit_name, rate_limited=False)
 
     async def mark_permanent_failure(self, account: Account, error_code: str) -> bool:
-        """Downgrade *account* to its permanent-failure status and, when that
-        downgrade actually lands, exclude it from local routing.
-
-        Returns whether the permanent downgrade applied (or was already in
-        effect). When the guarded status write MISSES because a peer replica
-        concurrently re-authed/imported and rotated ``refresh_token_encrypted``
-        (the DB row was repaired and left ACTIVE), the account is NOT marked
-        routing-unavailable in this replica's local overlay -- excluding a
-        freshly repaired healthy account would be a self-inflicted routing loss
-        that undermines the CAS guard. Only a real downgrade (CAS applied, or no
-        write needed because the primary refresh authority already CAS-wrote it)
-        both persists the failure status and applies the local exclusion.
+        """Apply a permanent failure without overwriting a concurrent re-auth.
+        Deactivated and revoked-access accounts stop routing. Other re-auth cases keep using their stored access.
         """
         lock = await self._get_account_lock(account.id)
         async with lock:
@@ -1764,11 +1856,7 @@ class LoadBalancer:
                     state,
                     expected_refresh_token_encrypted=account.refresh_token_encrypted,
                 )
-            # Honor the guarded-CAS result: only exclude the account from local
-            # routing when the permanent downgrade actually applied. A CAS miss
-            # means a peer replica repaired/rotated the row (still ACTIVE), so
-            # keep the healthy account selectable here.
-            if downgraded:
+            if downgraded and state.blocks_routing:
                 mark_account_routing_unavailable(account.id)
             self._selection_inputs_cache.invalidate()
             return downgraded
@@ -1795,9 +1883,11 @@ class LoadBalancer:
             account_snapshot = _clone_account(account)
             state = self._state_for(account)
             state.error_count = max(state.error_count + count, minimum_error_count)
-            state.last_error_at = time.time()
+            state.last_error_at = self._clock.time()
             self._sync_runtime_state(account, state)
+            quota_recovery.record_non_quota_error(self._runtime[account.id], state, minimum_error_count)
             runtime = self._runtime.get(account.id)
+            record_outcome_locked(self._runtime[account.id], state.last_error_at, success=False, count=count)
             if runtime and runtime.health_tier == HEALTH_TIER_PROBING:
                 runtime.probe_success_streak = 0
             async with self._repo_factory() as repos:
@@ -1807,12 +1897,10 @@ class LoadBalancer:
         """Clear transient error state after a successful upstream request."""
         lock = await self._get_account_lock(account.id)
         async with lock:
-            runtime = self._runtime.get(account.id)
+            runtime = self._runtime.setdefault(account.id, RuntimeState())
+            record_outcome_locked(runtime, self._clock.time(), success=True)
             if runtime and runtime.error_count > 0:
-                runtime.error_count = 0
-                runtime.last_error_at = None
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
             if runtime and runtime.health_tier == HEALTH_TIER_PROBING:
                 runtime.probe_success_streak += 1
                 runtime.version += 1
@@ -1855,19 +1943,32 @@ class LoadBalancer:
                 account=account,
                 monthly_entry=monthly_entry,
                 secondary_entry=secondary_entry,
+                primary_entry=primary_entry,
             )
-            normalized_usage = _normalize_usage_inputs(
+            primary_entry = usage_core.current_primary_usage(primary_entry, effective_secondary_entry)
+            # Repository teardown rolls back reads and expires ORM rows. Keep
+            # loaded snapshots for normalization after the session has closed.
+            account = _clone_account(account)
+            primary_entry = clone_row(primary_entry) if primary_entry is not None else None
+            secondary_entry = clone_row(secondary_entry) if secondary_entry is not None else None
+            effective_secondary_entry = clone_row(effective_secondary_entry) if effective_secondary_entry else None
+            now = self._clock.time()
+            normalized_usage = normalize_usage_inputs(
                 account=account,
                 primary_entry=primary_entry,
                 secondary_entry=effective_secondary_entry,
-                now_epoch=int(time.time()),
+                now_epoch=int(now),
             )
-            health_primary_used = _health_tier_primary_used(
+            health_primary_used = health_tier_primary_used(
                 plan_type=account.plan_type,
                 primary_used=normalized_usage.primary_used,
             )
             routing_policy = _normalize_account_routing_policy(account.routing_policy)
+        # C2-3 resilience toggles: one dashboard snapshot before the lock.
+        resilience = resolve_resilience_toggles(await get_settings_cache().get())
 
+        # C2-2 routing/overload: resolved before the lock, the knobs selection uses.
+        tunables = self.current_routing_tunables()
         async with lock:
             runtime = self._runtime.setdefault(account_id, RuntimeState())
             # Treat settlement as a local CAS: the newer runtime health
@@ -1880,20 +1981,19 @@ class LoadBalancer:
                 account=account,
                 primary_entry=primary_entry,
                 secondary_entry=effective_secondary_entry,
+                latest_secondary_entry=secondary_entry,
                 runtime=replace(runtime),
+                routing_tunables=tunables,
+                now=now,
+                soft_drain_enabled=resilience.soft_drain_enabled,
             )
             account_status = normalized_state.status
-            if account_status != AccountStatus.ACTIVE:
+            if account_status not in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED):
                 return
 
-            settings = get_settings()
-            now = time.time()
             was_probe_eligible = runtime.health_tier == HEALTH_TIER_PROBING
             if was_probe_eligible and (runtime.error_count > 0 or runtime.last_error_at is not None):
-                runtime.error_count = 0
-                runtime.last_error_at = None
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
 
             _sync_runtime_health_tier(
                 account_id=account_id,
@@ -1903,15 +2003,12 @@ class LoadBalancer:
                 routing_policy=routing_policy,
                 runtime=runtime,
                 now=now,
-                soft_drain_enabled=getattr(settings, "soft_drain_enabled", True),
+                soft_drain_enabled=resilience.soft_drain_enabled,
             )
             if runtime.health_tier != HEALTH_TIER_PROBING:
                 return
             if not was_probe_eligible and (runtime.error_count > 0 or runtime.last_error_at is not None):
-                runtime.error_count = 0
-                runtime.last_error_at = None
-                runtime.version += 1
-                runtime.health_version += 1
+                quota_recovery.clear_error_history(runtime, bump_versions=True)
 
             runtime.probe_success_streak += 1
             runtime.version += 1
@@ -1924,7 +2021,7 @@ class LoadBalancer:
                 routing_policy=routing_policy,
                 runtime=runtime,
                 now=now,
-                soft_drain_enabled=getattr(settings, "soft_drain_enabled", True),
+                soft_drain_enabled=resilience.soft_drain_enabled,
             )
 
     def _state_for(self, account: Account) -> AccountState:
@@ -1957,42 +2054,23 @@ class LoadBalancer:
         *,
         selected: bool = False,
         expected_version: int | None = None,
+        quota_hold_pool: str | None = None,
     ) -> bool:
         runtime = self._runtime.setdefault(account.id, RuntimeState())
         if expected_version is not None and runtime.version != expected_version:
             if selected:
-                runtime.last_selected_at = time.time()
+                runtime.last_selected_at = self._clock.time()
                 runtime.version += 1
             return False
 
-        dirty = False
-        if runtime.reset_at != state.reset_at:
-            runtime.reset_at = state.reset_at
-            dirty = True
-        if runtime.cooldown_until != state.cooldown_until:
-            runtime.cooldown_until = state.cooldown_until
-            dirty = True
-        if runtime.blocked_at != state.blocked_at:
-            runtime.blocked_at = state.blocked_at
-            dirty = True
-        if runtime.last_error_at != state.last_error_at:
-            runtime.last_error_at = state.last_error_at
-            dirty = True
-        if runtime.error_count != state.error_count:
-            runtime.error_count = state.error_count
-            dirty = True
-        if account.status != state.status:
-            dirty = True
-        if account.deactivation_reason != state.deactivation_reason:
-            dirty = True
-        health_dirty = dirty
-        if selected:
-            runtime.last_selected_at = time.time()
-            dirty = True
-        if dirty:
-            runtime.version += 1
-        if health_dirty:
-            runtime.health_version += 1
+        quota_recovery.sync_runtime_hold_state(
+            runtime,
+            state,
+            account=account,
+            selected_at=self._clock.time() if selected else None,
+            quota_hold_pool=quota_hold_pool,
+            now=self._clock.time(),
+        )
         return True
 
     async def _persist_selection_state(
@@ -2003,7 +2081,7 @@ class LoadBalancer:
     ) -> set[str]:
         stale_account_ids: set[str] = set()
         for state in states:
-            if state.ignore_standard_quota:
+            if state.ignore_standard_quota or state.blocks_routing:
                 continue
             account = account_map.get(state.account_id)
             if account is not None:
@@ -2090,46 +2168,71 @@ def _build_states(
     latest_primary: Mapping[str, UsageHistory | AdditionalUsageHistory],
     latest_secondary: Mapping[str, UsageHistory | AdditionalUsageHistory],
     latest_monthly: Mapping[str, UsageHistory],
+    standard_latest_primary: Mapping[str, UsageHistory] | None = None,
+    standard_latest_secondary: Mapping[str, UsageHistory] | None = None,
     runtime: dict[str, RuntimeState],
+    now: float | None = None,
     routing_policy_override: str | None = None,
     ignore_standard_quota_account_ids: frozenset[str] = frozenset(),
+    encryptor: TokenEncryptor | None = None,
+    routing_tunables: RoutingTunables | None = None,
+    soft_drain_enabled: bool | None = None,
+    model: str | None = None,
+    log_weight_transitions: bool = True,
 ) -> tuple[list[AccountState], dict[str, Account]]:
+    now = REAL_CLOCK.time() if now is None else now
+    # Request and background callers pass their snapshot's values; None (tests, tools) = environment layer.
+    tunables = routing_tunables or effective_routing_tunables()
     states: list[AccountState] = []
     account_map: dict[str, Account] = {}
+    has_standard_recovery_inputs = standard_latest_primary is not None or standard_latest_secondary is not None
 
     for account in accounts:
-        secondary_entry: UsageHistory | AdditionalUsageHistory | None = latest_secondary.get(account.id)
+        raw_secondary_entry = latest_secondary.get(account.id)
+        secondary_entry: UsageHistory | AdditionalUsageHistory | None = raw_secondary_entry
         if account.id not in ignore_standard_quota_account_ids:
             secondary_entry = _select_long_window_entry(
                 account=account,
                 monthly_entry=latest_monthly.get(account.id),
-                secondary_entry=secondary_entry,
+                secondary_entry=raw_secondary_entry,
+                primary_entry=latest_primary.get(account.id),
+            )
+        recovery_primary: UsageHistory | None | object = quota_recovery._UNSET
+        recovery_secondary: UsageHistory | None | object = quota_recovery._UNSET
+        if account.id in ignore_standard_quota_account_ids and has_standard_recovery_inputs:
+            recovery_primary = standard_latest_primary.get(account.id) if standard_latest_primary is not None else None
+            recovery_secondary = (
+                standard_latest_secondary.get(account.id) if standard_latest_secondary is not None else None
             )
         state = _state_from_account(
             account=account,
             primary_entry=latest_primary.get(account.id),
             secondary_entry=secondary_entry,
+            latest_secondary_entry=raw_secondary_entry,
+            recovery_primary_entry=recovery_primary,
+            recovery_secondary_entry=recovery_secondary,
             runtime=runtime.setdefault(account.id, RuntimeState()),
+            access_token_expires_at=(
+                account_access_token_expires_at(account, encryptor)
+                if account.status == AccountStatus.REAUTH_REQUIRED and encryptor is not None
+                else None
+            ),
+            soft_drain_enabled=soft_drain_enabled,
+            now=now,
+            routing_tunables=tunables,
         )
         if routing_policy_override is not None and account.id in ignore_standard_quota_account_ids:
             state.routing_policy = routing_policy_override
         state.ignore_standard_quota = account.id in ignore_standard_quota_account_ids
         states.append(state)
         account_map[account.id] = account
+    apply_latency_cohort_weights(states, runtime, now=now, model=model, log_transitions=log_weight_transitions)
     return states, account_map
 
 
-def _account_lease_stale_ttl_seconds(kind: AccountLeaseKind, settings: object) -> float:
-    ttl_seconds = float(getattr(settings, "proxy_account_lease_ttl_seconds", 900.0))
-    if kind != "stream":
-        return ttl_seconds
-    valid_stream_budget_seconds = max(
-        ttl_seconds,
-        float(getattr(settings, "proxy_request_budget_seconds", ttl_seconds)),
-        float(getattr(settings, "http_responses_stream_request_budget_seconds", ttl_seconds)),
-        float(getattr(settings, "http_responses_session_bridge_request_budget_seconds", ttl_seconds)),
-    )
-    return max(ttl_seconds, valid_stream_budget_seconds + _ACCOUNT_STREAM_LEASE_STALE_GRACE_SECONDS)
+def effective_routing_tunables(dashboard_settings: object | None = None) -> RoutingTunables:
+    """Routing/overload knobs from a cached dashboard row; ``None`` = environment alone (C2-2)."""
+    return resolve_routing_tunables(dashboard_settings, startup_settings=get_settings())
 
 
 def effective_account_concurrency_caps(dashboard_settings: object | None = None) -> AccountConcurrencyCaps:
@@ -2218,15 +2321,6 @@ def _additional_quota_routing_policy_override(limit_name: str | None, policies: 
     return policy
 
 
-def _normalize_additional_quota_key(raw_quota_key: str) -> str | None:
-    canonical_key = canonicalize_additional_quota_key(quota_key=raw_quota_key, limit_name=raw_quota_key)
-    if canonical_key is None:
-        return None
-    if get_additional_quota_definition(canonical_key) is None:
-        return None
-    return canonical_key
-
-
 def _parse_additional_quota_routing_policies(raw_policies: str) -> dict[str, str]:
     if not raw_policies:
         return {}
@@ -2240,7 +2334,7 @@ def _parse_additional_quota_routing_policies(raw_policies: str) -> dict[str, str
     for quota_key, policy in parsed.items():
         if not isinstance(quota_key, str) or not isinstance(policy, str):
             continue
-        normalized_key = _normalize_additional_quota_key(quota_key)
+        normalized_key = normalize_additional_quota_key(quota_key)
         normalized_policy = policy.strip().lower()
         if normalized_key and normalized_policy in _ADDITIONAL_QUOTA_ROUTING_POLICIES:
             policies[normalized_key] = normalized_policy
@@ -2252,14 +2346,24 @@ def _state_from_account(
     account: Account,
     primary_entry: UsageHistory | AdditionalUsageHistory | None,
     secondary_entry: UsageHistory | AdditionalUsageHistory | None,
+    latest_secondary_entry: UsageHistory | AdditionalUsageHistory | None | object = quota_recovery._UNSET,
+    recovery_primary_entry: UsageHistory | None | object = quota_recovery._UNSET,
+    recovery_secondary_entry: UsageHistory | None | object = quota_recovery._UNSET,
     runtime: RuntimeState,
+    access_token_expires_at: float | None = None,
+    now: float | None = None,
+    routing_tunables: RoutingTunables | None = None,
+    soft_drain_enabled: bool | None = None,
 ) -> AccountState:
+    now = REAL_CLOCK.time() if now is None else now
+    tunables = routing_tunables or effective_routing_tunables()
     routing_policy = _normalize_account_routing_policy(getattr(account, "routing_policy", None))
-    normalized_usage = _normalize_usage_inputs(
+    primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
+    normalized_usage = normalize_usage_inputs(
         account=account,
         primary_entry=primary_entry,
         secondary_entry=secondary_entry,
-        now_epoch=int(time.time()),
+        now_epoch=int(now),
     )
     primary_used = normalized_usage.primary_used
     primary_reset = normalized_usage.primary_reset
@@ -2267,53 +2371,53 @@ def _state_from_account(
     effective_secondary_entry = normalized_usage.effective_secondary_entry
     secondary_used = normalized_usage.secondary_used
     secondary_reset = normalized_usage.secondary_reset
-    credits_has, credits_unlimited, credits_balance = _extract_credit_status(
+    rec_primary, rec_eff_sec, rec_latest_sec = quota_recovery.resolve_recovery_inputs(
+        account,
+        primary_entry,
+        effective_secondary_entry,
+        latest_secondary_entry,
+        recovery_primary_entry,
+        recovery_secondary_entry,
+        runtime=runtime,
+    )
+    runtime_reset_at, runtime_blocked_at, runtime_cooldown_until = quota_recovery.recovered_runtime_holds_for_entries(
+        account,
+        runtime,
+        rec_primary,
+        primary_window_minutes,
+        rec_eff_sec,
+        latest_secondary=rec_latest_sec,
+        now=now,
+    )
+    effective_blocked_at = float(account.blocked_at) if account.blocked_at is not None else runtime_blocked_at
+    credits_has, credits_unlimited, credits_balance = extract_credit_status(
         primary_entry,
         effective_secondary_entry,
         secondary_entry,
+        recorded_after=(
+            effective_blocked_at
+            if account.status in {AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED}
+            else None
+        ),
     )
-
-    # If the usage window has reset (reset_at is in the past), the last
-    # recorded sample describes an expired window at ANY used percentage:
-    # upstream may have stopped reporting the window entirely (e.g. the
-    # temporary 5h-limit removal), in which case the row is never rewritten
-    # and a frozen sub-100% sample would otherwise hold drain tiers and
-    # budget pressure forever. Zero the derived locals — not the stored
-    # rows — so the account is not incorrectly blocked or deprioritised
-    # while waiting for the next usage refresh. Expired samples map to 0.0
-    # rather than None because usage-derived status recovery only evaluates
-    # non-None percentages.
-    now = time.time()
-    now_epoch = int(now)
-    if primary_used is not None and primary_reset is not None and primary_reset <= now_epoch:
-        primary_used = 0.0
-        primary_reset = None
-    # A strictly newer long-window row proves a later fetch no longer
-    # reported the short window: drop the stale duration — whether or not
-    # the stale row's reset has elapsed — so phase planning stops treating
-    # the account as having a short phase window.
-    if (
-        primary_window_minutes is not None
-        and primary_entry is not None
-        and effective_secondary_entry is not None
-        and effective_secondary_entry is not primary_entry
-        and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > _SIBLING_FETCH_MARGIN_SECONDS
-    ):
-        primary_window_minutes = None
-    if secondary_used is not None and secondary_reset is not None and secondary_reset <= now_epoch:
-        secondary_used = 0.0
-        secondary_reset = None
+    quota_primary_used = health_tier_primary_used(plan_type=account.plan_type, primary_used=primary_used)
+    quota_available = usage_windows_allow_recovery(
+        quota_primary_used, secondary_used, credits_has, credits_unlimited, credits_balance
+    )
     ignore_zero_capacity_primary_runtime_reset = False
     status_seed = account.status
     long_window_quota_available = (
         effective_secondary_entry is not None
-        and _usage_entry_is_recent_enough(effective_secondary_entry.recorded_at)
+        and usage_entry_is_recent_enough(effective_secondary_entry.recorded_at, now=now)
         and effective_secondary_entry.used_percent is not None
-        and float(effective_secondary_entry.used_percent) < 100.0
+        and (
+            secondary_used is not None
+            and secondary_used < 100.0
+            or effective_secondary_entry.reset_at is None
+            or float(effective_secondary_entry.reset_at) > now
+        )
+        and quota_available
     )
-    effective_blocked_at = float(account.blocked_at) if account.blocked_at is not None else runtime.blocked_at
-
     # An account marked RATE_LIMITED by an actual 429 always carries a
     # blocked_at marker (stale window-derived RATE_LIMITED rows do not).
     # Evaluate the persisted cooldown against the ORIGINAL persisted
@@ -2330,28 +2434,23 @@ def _state_from_account(
             rate_limited_cooldown_deadline = persisted_deadline
         if (
             rate_limited_cooldown_deadline is not None
-            and runtime.cooldown_until is not None
-            and runtime.cooldown_until <= now
-            and runtime.blocked_at is not None
-            and runtime.blocked_at >= effective_blocked_at
+            and runtime_cooldown_until is not None
+            and runtime_cooldown_until <= now
+            and runtime_blocked_at is not None
+            and runtime_blocked_at >= effective_blocked_at
         ):
-            # The marking replica keeps its existing early-recovery gate: fresh
-            # post-block usage evidence lifts the hold locally; peers (with no
-            # runtime knowledge of the 429) wait for the persisted deadline.
-            # The runtime block marker must be at least as recent as the
-            # persisted block: leftover runtime state from an earlier 429 does
-            # not prove this replica observed the current one.
+            # Only the replica that observed this block may recover before its persisted deadline.
             early_freshness_entry = _rate_limited_freshness_entry(
                 account=account,
                 primary_entry=primary_entry,
                 long_window_entry=effective_secondary_entry,
+                now=now,
             )
-            if early_freshness_entry is not None and early_freshness_entry.recorded_at is not None:
-                recorded_epoch = early_freshness_entry.recorded_at.replace(tzinfo=timezone.utc).timestamp()
-                if recorded_epoch > effective_blocked_at:
-                    rate_limited_cooldown_deadline = None
+            if quota_available and usage_entry_recorded_after_block(early_freshness_entry, effective_blocked_at):
+                rate_limited_cooldown_deadline = None
 
-    if usage_core.capacity_for_plan(account.plan_type, "primary") == 0.0 and (
+    primary_capacity = usage_core.capacity_for_plan(account.plan_type, "primary")
+    if primary_capacity == 0.0 and (
         account.status != AccountStatus.RATE_LIMITED
         or (
             rate_limited_cooldown_deadline is None
@@ -2365,7 +2464,7 @@ def _state_from_account(
             )
         )
     ):
-        primary_used = _health_tier_primary_used(
+        primary_used = health_tier_primary_used(
             plan_type=account.plan_type,
             primary_used=primary_used,
         )
@@ -2378,7 +2477,6 @@ def _state_from_account(
     # Use account.reset_at from DB as the authoritative source for runtime reset
     # and to survive process restarts.
     persisted_reset_at = float(account.reset_at) if account.reset_at is not None else None
-    runtime_reset_at = runtime.reset_at
     # Validate only future RATE_LIMITED hints. Elapsed deadlines must still
     # reach apply_usage_quota's ordinary expiry transition, and QUOTA_EXCEEDED
     # deadlines have separate recovery semantics.
@@ -2394,17 +2492,13 @@ def _state_from_account(
         and account.reset_at > now
     )
     db_reset_at = None if ignore_zero_capacity_primary_runtime_reset else persisted_reset_at
-    if status_seed in (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED) or runtime.blocked_at is not None:
+    if status_seed in (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED) or runtime_blocked_at is not None:
         effective_runtime_reset = db_reset_at or runtime_reset_at
     else:
         effective_runtime_reset = None
 
-    # Defense-in-depth for RATE_LIMITED rows persisted without a reset_at
-    # deadline (written before cooldown persistence, or by an older replica):
-    # hold the account out of rotation for a minimum floor window after
-    # blocked_at instead of letting a replica with no runtime knowledge of
-    # the 429 flip it straight back to ACTIVE. Once the floor elapses,
-    # recovery proceeds through the normal CAS-guarded persistence path.
+    # Resetless rate limits retain a minimum hold after blocked_at across restarts;
+    # after this floor, recovery uses the normal compare-and-set persistence path.
     if (
         status_seed == AccountStatus.RATE_LIMITED
         and effective_runtime_reset is None
@@ -2417,56 +2511,57 @@ def _state_from_account(
     if (
         account.status == AccountStatus.QUOTA_EXCEEDED
         and effective_runtime_reset is not None
-        and effective_runtime_reset > time.time()
+        and effective_runtime_reset > now
         and effective_blocked_at is None
         and effective_secondary_entry is not None
-        and _usage_entry_is_recent_enough(effective_secondary_entry.recorded_at)
-        and effective_secondary_entry.used_percent is not None
-        and float(effective_secondary_entry.used_percent) < 100.0
+        and long_window_quota_available
         and effective_secondary_entry.reset_at is not None
         and float(effective_secondary_entry.reset_at) > effective_runtime_reset
     ):
         effective_runtime_reset = None
 
-    # Clear the runtime reset guard only when a post-block refresh has been
-    # observed and the debounce period is over.
-    #
-    # QUOTA_EXCEEDED uses a persisted blocked_at marker so recovery survives
-    # process restarts. RATE_LIMITED keeps the narrower runtime-only gate: only
-    # the replica that observed the 429 (and therefore holds the runtime
-    # cooldown) may recover the account early on fresh post-block usage
-    # evidence; peers wait for the persisted reset_at deadline to elapse. The
-    # runtime block marker must be at least as recent as the effective block:
-    # leftover runtime state from an earlier 429 does not prove this replica
-    # observed the current one.
-    cooldown_ready = False
-    if account.status == AccountStatus.QUOTA_EXCEEDED:
-        cooldown_ready = (
-            effective_blocked_at is not None and time.time() >= effective_blocked_at + QUOTA_EXCEEDED_COOLDOWN_SECONDS
-        )
-    elif (
-        runtime.cooldown_until is not None
-        and runtime.cooldown_until <= time.time()
-        and runtime.blocked_at is not None
-        and effective_blocked_at is not None
-        and runtime.blocked_at >= effective_blocked_at
-    ):
-        cooldown_ready = True
+    # Post-block evidence clears resets after debounce. Quota recovery uses persisted
+    # markers; early rate-limit recovery requires this replica's runtime block evidence.
+    cooldown_ready = quota_recovery.is_cooldown_ready(
+        account.status,
+        effective_blocked_at=effective_blocked_at,
+        runtime_blocked_at=runtime_blocked_at,
+        runtime_cooldown_until=runtime_cooldown_until,
+        now=now,
+        quota_exceeded_cooldown_seconds=QUOTA_EXCEEDED_COOLDOWN_SECONDS,
+    )
 
     if cooldown_ready and effective_blocked_at is not None:
         if account.status == AccountStatus.QUOTA_EXCEEDED:
-            freshness_entry = effective_secondary_entry
+            freshness_entry = (
+                effective_secondary_entry if secondary_used is not None and secondary_used < 100.0 else None
+            )
         elif account.status == AccountStatus.RATE_LIMITED:
             freshness_entry = _rate_limited_freshness_entry(
                 account=account,
                 primary_entry=primary_entry,
                 long_window_entry=effective_secondary_entry,
+                now=now,
             )
         else:
             freshness_entry = None
-        if freshness_entry and freshness_entry.recorded_at is not None:
-            recorded_epoch = freshness_entry.recorded_at.replace(tzinfo=timezone.utc).timestamp()
-            if recorded_epoch > effective_blocked_at:
+        recovery_quota_available = account.status != AccountStatus.RATE_LIMITED or quota_available
+        if recovery_quota_available and usage_entry_recorded_after_block(freshness_entry, effective_blocked_at):
+            resolved_status, _, _ = apply_usage_quota(
+                status=status_seed,
+                primary_used=primary_used,
+                primary_reset=primary_reset,
+                primary_window_minutes=primary_window_minutes,
+                runtime_reset=None,
+                secondary_used=secondary_used,
+                secondary_reset=secondary_reset,
+                credits_has=credits_has,
+                credits_unlimited=credits_unlimited,
+                credits_balance=credits_balance,
+                infer_status_from_usage=False,
+                now=now,
+            )
+            if resolved_status == AccountStatus.ACTIVE:
                 effective_runtime_reset = None
 
     rejected_reset_recovery_evidence = False
@@ -2475,23 +2570,18 @@ def _state_from_account(
             account=account,
             primary_entry=primary_entry,
             long_window_entry=effective_secondary_entry,
+            now=now,
         )
-        # One healthy window must not conceal exhaustion in another applicable
-        # window; at least one window must also have supplied actual evidence.
-        all_quota_windows_available = (
-            (primary_used is None or float(primary_used) < 100.0)
-            and (secondary_used is None or float(secondary_used) < 100.0)
-            and (primary_used is not None or secondary_used is not None)
-        )
-        rejected_reset_recovery_evidence = all_quota_windows_available and _usage_entry_is_recent_available(
-            rejected_reset_freshness_entry
+        rejected_reset_recovery_evidence = quota_available and usage_entry_is_recent_enough(
+            rejected_reset_freshness_entry.recorded_at if rejected_reset_freshness_entry else None,
+            now=now,
         )
         if effective_blocked_at is not None:
             # A sample predating the 429 cannot disprove the persisted block.
             rejected_reset_recovery_evidence = (
                 rejected_reset_recovery_evidence
                 and now >= effective_blocked_at + RATE_LIMITED_MIN_COOLDOWN_SECONDS
-                and _usage_entry_recorded_after_block(rejected_reset_freshness_entry, effective_blocked_at)
+                and usage_entry_recorded_after_block(rejected_reset_freshness_entry, effective_blocked_at)
             )
 
     # A resetless rate limit whose runtime cooldown was lost (e.g. a restart
@@ -2500,8 +2590,25 @@ def _state_from_account(
     # it. Evidence-gated clearing above always starts from a persisted or
     # runtime reset, so this only matches the truly resetless case.
     resetless_rate_limit_without_evidence = (
-        status_seed == AccountStatus.RATE_LIMITED and account.reset_at is None and runtime.reset_at is None
+        status_seed == AccountStatus.RATE_LIMITED and account.reset_at is None and runtime_reset_at is None
     )
+
+    quota_secondary_used = secondary_used
+    if (
+        status_seed == AccountStatus.QUOTA_EXCEEDED
+        and secondary_used is not None
+        and secondary_used >= 100.0
+        and effective_secondary_entry is not None
+        and (
+            not usage_entry_is_recent_enough(effective_secondary_entry.recorded_at, now=now)
+            or (
+                effective_blocked_at is not None
+                and not usage_entry_recorded_after_block(effective_secondary_entry, effective_blocked_at)
+            )
+        )
+    ):
+        # Historical exhaustion cannot rewrite a newer upstream rejection's deadline.
+        quota_secondary_used = None
 
     status, used_percent, reset_at = apply_usage_quota(
         status=status_seed,
@@ -2509,12 +2616,13 @@ def _state_from_account(
         primary_reset=primary_reset,
         primary_window_minutes=primary_window_minutes,
         runtime_reset=effective_runtime_reset,
-        secondary_used=secondary_used,
+        secondary_used=quota_secondary_used,
         secondary_reset=secondary_reset,
         credits_has=credits_has,
         credits_unlimited=credits_unlimited,
         credits_balance=credits_balance,
         infer_status_from_usage=False,
+        now=now,
     )
     if resetless_rate_limit_without_evidence and primary_used is None and status == AccountStatus.ACTIVE:
         status = AccountStatus.RATE_LIMITED
@@ -2522,14 +2630,16 @@ def _state_from_account(
         status = AccountStatus.RATE_LIMITED
         reset_at = float(account.reset_at)
 
-    if status == AccountStatus.QUOTA_EXCEEDED:
-        next_blocked_at = effective_blocked_at
-    elif status == AccountStatus.RATE_LIMITED and account.status != AccountStatus.QUOTA_EXCEEDED:
-        next_blocked_at = effective_blocked_at
-    else:
-        next_blocked_at = None
+    next_blocked_at = (
+        effective_blocked_at
+        if status == AccountStatus.QUOTA_EXCEEDED
+        or (status == AccountStatus.RATE_LIMITED and account.status != AccountStatus.QUOTA_EXCEEDED)
+        else None
+    )
 
-    settings = get_settings()
+    if soft_drain_enabled is None:
+        # C2-3 resilience toggles: callers pass the dashboard value; None (tests, tools) = env alias / default.
+        soft_drain_enabled = resolve_resilience_toggles(None, startup_settings=get_settings()).soft_drain_enabled
     new_tier = _sync_runtime_health_tier(
         account_id=account.id,
         status=status,
@@ -2537,21 +2647,20 @@ def _state_from_account(
         secondary_used_percent=secondary_used,
         routing_policy=routing_policy,
         runtime=runtime,
-        now=time.time(),
-        soft_drain_enabled=getattr(settings, "soft_drain_enabled", True),
+        now=now,
+        soft_drain_enabled=soft_drain_enabled,
     )
 
-    inflight_pressure_pct = (runtime.inflight_response_creates + runtime.inflight_streams) * getattr(
-        settings, "proxy_account_inflight_penalty_pct", 2.5
-    )
+    inflight_pressure_pct = (
+        runtime.inflight_response_creates + runtime.inflight_streams
+    ) * tunables.inflight_penalty_pct
     leased_token_pressure_pct = 0.0
     long_window_key = "secondary"
     if effective_secondary_entry is not None and effective_secondary_entry.window == "monthly":
         long_window_key = "monthly"
     capacity_credits = usage_core.capacity_for_plan(account.plan_type, long_window_key) or 0.0
     if capacity_credits > 0.0 and runtime.leased_tokens > 0:
-        lease_token_weight = getattr(settings, "proxy_account_lease_token_weight", 1.0)
-        leased_token_pressure_pct = runtime.leased_tokens * lease_token_weight / capacity_credits * 100.0
+        leased_token_pressure_pct = runtime.leased_tokens * tunables.lease_token_weight / capacity_credits * 100.0
     pressure_pct = inflight_pressure_pct + leased_token_pressure_pct
     effective_used_percent = None if used_percent is None else min(100.0, used_percent + pressure_pct)
     effective_secondary_used_percent = None if secondary_used is None else min(100.0, secondary_used + pressure_pct)
@@ -2565,8 +2674,10 @@ def _state_from_account(
         primary_reset_at=primary_reset,
         primary_window_minutes=primary_window_minutes,
         blocked_at=next_blocked_at,
-        cooldown_until=runtime.cooldown_until,
+        cooldown_until=runtime_cooldown_until,
         secondary_used_percent=effective_secondary_used_percent,
+        persisted_used_percent=used_percent,
+        persisted_secondary_used_percent=secondary_used,
         secondary_reset_at=secondary_reset,
         last_error_at=runtime.last_error_at,
         last_selected_at=runtime.last_selected_at,
@@ -2577,84 +2688,15 @@ def _state_from_account(
         health_tier=new_tier,
         priority_used_percent=used_percent if usage_exhaustion_evidence_status else None,
         priority_secondary_used_percent=secondary_used if usage_exhaustion_evidence_status else None,
+        access_token_expires_at=access_token_expires_at,
         inflight_response_creates=runtime.inflight_response_creates,
         inflight_streams=runtime.inflight_streams,
         leased_tokens=runtime.leased_tokens,
         routing_policy=routing_policy,
+        selection_weight_multiplier=error_rate_weight_multiplier(
+            runtime, now, policy=ErrorRateWeightingPolicy(enabled=tunables.error_rate_weighting_enabled)
+        ),
     )
-
-
-def _normalize_usage_inputs(
-    *,
-    account: Account,
-    primary_entry: _UsageWindowEntry | None,
-    secondary_entry: _UsageWindowEntry | None,
-    now_epoch: int,
-) -> _NormalizedUsageInputs:
-    """Normalize persisted usage for routing and explicit probe settlement."""
-    primary_used = primary_entry.used_percent if primary_entry else None
-    primary_reset = primary_entry.reset_at if primary_entry else None
-    primary_window_minutes = primary_entry.window_minutes if primary_entry else None
-    effective_secondary_entry = secondary_entry
-    if (
-        effective_secondary_entry is not None
-        and effective_secondary_entry.window == "monthly"
-        and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
-    ):
-        effective_secondary_entry = None
-    primary_row = usage_history_to_window_row(primary_entry) if primary_entry is not None else None
-    secondary_row = usage_history_to_window_row(secondary_entry) if secondary_entry is not None else None
-    # Weekly-only accounts may not emit a dedicated secondary row; treat the
-    # weekly primary row as quota-window input for balancer decisions. When
-    # both rows exist, prefer the newer weekly snapshot.
-    if primary_row is not None and usage_core.should_use_weekly_primary(primary_row, secondary_row):
-        effective_secondary_entry = primary_entry
-        primary_used = None
-        primary_reset = None
-        primary_window_minutes = None
-
-    secondary_used = effective_secondary_entry.used_percent if effective_secondary_entry else None
-    secondary_reset = effective_secondary_entry.reset_at if effective_secondary_entry else None
-
-    # Expired rows describe prior windows. Zero derived values without
-    # rewriting history so stale samples cannot hold drain tiers forever.
-    if primary_used is not None and primary_reset is not None and primary_reset <= now_epoch:
-        primary_used = 0.0
-        primary_reset = None
-    # A strictly newer long-window row proves a later fetch no longer
-    # reported the short window, so phase planning drops the stale duration.
-    if (
-        primary_window_minutes is not None
-        and primary_entry is not None
-        and effective_secondary_entry is not None
-        and effective_secondary_entry is not primary_entry
-        and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > _SIBLING_FETCH_MARGIN_SECONDS
-    ):
-        primary_window_minutes = None
-    if secondary_used is not None and secondary_reset is not None and secondary_reset <= now_epoch:
-        secondary_used = 0.0
-        secondary_reset = None
-
-    return _NormalizedUsageInputs(
-        primary_used=primary_used,
-        primary_reset=primary_reset,
-        primary_window_minutes=primary_window_minutes,
-        effective_secondary_entry=effective_secondary_entry,
-        secondary_used=secondary_used,
-        secondary_reset=secondary_reset,
-    )
-
-
-def _health_tier_primary_used(*, plan_type: str | None, primary_used: float | None) -> float | None:
-    """Drop primary usage when the plan has no primary-window capacity."""
-    # Storage may retain a legacy/synthetic primary row for free accounts. The
-    # health state machine must follow plan capacity, not the row's slot, or
-    # both ordinary routing and Force Probe can drain an account on a quota it
-    # does not have.
-    if usage_core.capacity_for_plan(plan_type, "primary") == 0.0:
-        return None
-    return primary_used
 
 
 def _sync_runtime_health_tier(
@@ -2719,38 +2761,66 @@ def background_recovery_state_from_account(
     account: Account,
     primary_entry: UsageHistory | None,
     secondary_entry: UsageHistory | None,
+    routing_tunables: RoutingTunables | None = None,
+    soft_drain_enabled: bool | None = None,
 ) -> AccountState:
-    """Evaluate recovery for a persisted blocked account without live runtime state.
+    """Evaluate recovery without live runtime state.
 
-    The usage refresh scheduler only needs to know whether a persisted blocked
-    account can safely return to `active`. Seed a throwaway runtime snapshot
-    from the persisted block marker so fresh post-block usage rows can clear a
-    stale reset guard even when the original balancer process is gone.
+    Seed a throwaway runtime from the persisted block marker so post-block usage
+    can clear stale reset guards after a balancer restart. ``routing_tunables`` and
+    ``soft_drain_enabled`` are the caller's dashboard-snapshot values (health tier follows the dashboard).
     """
 
+    primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
     runtime = RuntimeState()
     blocked_at = float(account.blocked_at) if account.blocked_at is not None else None
-    now = time.time()
+    now = REAL_CLOCK.time()
     reset_at = float(account.reset_at) if account.reset_at is not None else None
     valid_reset_at = plausible_rate_limit_reset_at(reset_at, now=now)
 
     if blocked_at is not None:
         runtime.blocked_at = blocked_at
+        runtime.quota_hold_pool = quota_recovery.STANDARD_QUOTA_POOL
 
-    if account.status == AccountStatus.RATE_LIMITED and blocked_at is not None:
-        if valid_reset_at is not None:
-            runtime.cooldown_until = valid_reset_at
+    if account.status == AccountStatus.RATE_LIMITED and blocked_at is not None and valid_reset_at is not None:
+        runtime.cooldown_until = valid_reset_at
     state = _state_from_account(
         account=account,
         primary_entry=primary_entry,
         secondary_entry=secondary_entry,
         runtime=runtime,
+        now=now,
+        routing_tunables=routing_tunables,
+        soft_drain_enabled=soft_drain_enabled,
     )
     if account.status == AccountStatus.RATE_LIMITED:
+        normalized_usage = normalize_usage_inputs(
+            account=account,
+            primary_entry=primary_entry,
+            secondary_entry=secondary_entry,
+            now_epoch=int(now),
+        )
+        credits_has, credits_unlimited, credits_balance = extract_credit_status(
+            primary_entry,
+            normalized_usage.effective_secondary_entry,
+            secondary_entry,
+            recorded_after=blocked_at,
+        )
+        quota_available = usage_windows_allow_recovery(
+            health_tier_primary_used(
+                plan_type=account.plan_type,
+                primary_used=normalized_usage.primary_used,
+            ),
+            normalized_usage.secondary_used,
+            credits_has,
+            credits_unlimited,
+            credits_balance,
+        )
         freshness_entry = _rate_limited_freshness_entry(
             account=account,
             primary_entry=primary_entry,
-            long_window_entry=secondary_entry,
+            long_window_entry=normalized_usage.effective_secondary_entry,
+            now=now,
         )
         # Keep elapsed resets intact until _state_from_account evaluates the
         # selector's normal expiry path; only freshness gates the final repair.
@@ -2758,7 +2828,11 @@ def background_recovery_state_from_account(
             minimum_floor_deadline = blocked_at + RATE_LIMITED_MIN_COOLDOWN_SECONDS
             # An early explicit reset does not let scheduler reconciliation
             # bypass the persisted post-429 minimum floor.
-            if now < minimum_floor_deadline or not _usage_entry_recorded_after_block(freshness_entry, blocked_at):
+            if (
+                now < minimum_floor_deadline
+                or not quota_available
+                or not usage_entry_recorded_after_block(freshness_entry, blocked_at)
+            ):
                 return replace(
                     state,
                     status=AccountStatus.RATE_LIMITED,
@@ -2767,7 +2841,9 @@ def background_recovery_state_from_account(
                     cooldown_until=max(reset_at, minimum_floor_deadline),
                 )
         elif blocked_at is None and reset_at is not None and reset_at <= now:
-            if not _usage_entry_is_recent_available(freshness_entry):
+            if not quota_available or not usage_entry_is_recent_enough(
+                getattr(freshness_entry, "recorded_at", None), now=now
+            ):
                 return replace(
                     state,
                     status=AccountStatus.RATE_LIMITED,
@@ -2786,100 +2862,18 @@ def background_recovery_state_from_account(
     return state
 
 
-def _select_long_window_entry(
+def _filter_accounts_for_model(
+    accounts: list[Account],
+    model: str,
     *,
-    account: Account,
-    monthly_entry: UsageHistory | None,
-    secondary_entry: UsageHistory | AdditionalUsageHistory | None,
-) -> UsageHistory | AdditionalUsageHistory | None:
-    if monthly_entry is not None and usage_core.capacity_for_plan(account.plan_type, "monthly") is not None:
-        return monthly_entry
-    return secondary_entry
-
-
-def _rate_limited_freshness_entry(
-    *,
-    account: Account,
-    primary_entry: _UsageWindowEntry | None,
-    long_window_entry: _UsageWindowEntry | None,
-) -> _UsageWindowEntry | None:
-    if (
-        long_window_entry is not None
-        and long_window_entry.window == "monthly"
-        and usage_core.capacity_for_plan(account.plan_type, "monthly") is not None
-    ):
-        return long_window_entry
-    if primary_entry is None:
-        return long_window_entry
-    if long_window_entry is None:
-        return primary_entry
-    # A post-block refresh that no longer reports the short primary window
-    # writes only long-window rows, so a strictly newer long-window row is
-    # the recovery evidence — but only once the last primary sample's own
-    # reset deadline has provably elapsed, and only when that long window
-    # still has capacity. An exhausted long-window row must not clear the
-    # block: recovery would route traffic to an account whose long quota is
-    # still at 100%. While the primary sample still claims an active window,
-    # or omits reset metadata entirely, its freshness keeps gating recovery.
-    primary_window_expired = primary_entry.reset_at is not None and float(primary_entry.reset_at) <= time.time()
-    long_window_available = long_window_entry.used_percent is not None and float(long_window_entry.used_percent) < 100.0
-    if primary_window_expired and long_window_available and long_window_entry.recorded_at > primary_entry.recorded_at:
-        return long_window_entry
-    return primary_entry
-
-
-def _usage_entry_is_recent_available(entry: _UsageWindowEntry | None) -> bool:
-    return (
-        entry is not None
-        and _usage_entry_is_recent_enough(entry.recorded_at)
-        and entry.used_percent is not None
-        and float(entry.used_percent) < 100.0
+    service_tier: str | None = None,
+) -> list[Account]:
+    return _filter_accounts_for_model_impl(
+        accounts,
+        model,
+        registry=get_model_registry(),
+        service_tier=service_tier,
     )
-
-
-def _usage_entry_recorded_after_block(entry: _UsageWindowEntry | None, blocked_at: float) -> bool:
-    if entry is None or entry.recorded_at is None:
-        return False
-    recorded_at = entry.recorded_at
-    if recorded_at.tzinfo is None:
-        recorded_at = recorded_at.replace(tzinfo=timezone.utc)
-    return recorded_at.timestamp() > blocked_at
-
-
-def _extract_credit_status(
-    *entries: _UsageWindowEntry | None,
-) -> tuple[bool | None, bool | None, float | None]:
-    credit_entries: list[UsageHistory] = [
-        entry
-        for entry in entries
-        if isinstance(entry, UsageHistory)
-        and not (entry.credits_has is None and entry.credits_unlimited is None and entry.credits_balance is None)
-    ]
-    if not credit_entries:
-        return None, None, None
-    entry = max(
-        credit_entries,
-        key=lambda item: item.recorded_at if item.recorded_at is not None else datetime.min,
-    )
-    if entry is not None:
-        return entry.credits_has, entry.credits_unlimited, entry.credits_balance
-    return None, None, None
-
-
-def _usage_entry_is_recent_enough(recorded_at: datetime | None) -> bool:
-    if recorded_at is None:
-        return False
-    current_time = utcnow()
-    if current_time.tzinfo is None:
-        current_time = current_time.replace(tzinfo=timezone.utc)
-    interval_seconds = max(_usage_refresh_interval_seconds() * 2, 180)
-    recorded_time = recorded_at if recorded_at.tzinfo is not None else recorded_at.replace(tzinfo=timezone.utc)
-    return recorded_time >= current_time - timedelta(seconds=interval_seconds)
-
-
-def _usage_refresh_interval_seconds() -> int:
-    settings = config_settings.get_settings()
-    return int(getattr(settings, "usage_refresh_interval_seconds", _DEFAULT_USAGE_REFRESH_INTERVAL_SECONDS))
 
 
 def _filter_accounts_for_model_with_catalog_evidence(
@@ -2889,134 +2883,21 @@ def _filter_accounts_for_model_with_catalog_evidence(
     service_tier: str | None = None,
     additional_quota_can_override_account_catalog: bool = False,
 ) -> _ModelAccountFilterResult:
-    registry = get_model_registry()
-    account_indexes_cover_selection = True
-    get_snapshot = getattr(registry, "get_snapshot", None)
-    if callable(get_snapshot):
-        snapshot = get_snapshot()
-        account_indexes_cover_selection = snapshot is not None and all(
-            account.id in snapshot.account_plans for account in accounts
-        )
-    account_ids_for_model = getattr(registry, "account_ids_for_model", None)
-    general_model_account_ids = (
-        account_ids_for_model(model) if callable(account_ids_for_model) and account_indexes_cover_selection else None
-    )
-    if general_model_account_ids is None or additional_quota_can_override_account_catalog:
-        model_accounts = accounts
-    else:
-        model_accounts = [account for account in accounts if account.id in general_model_account_ids]
-
-    normalized_service_tier = service_tier.strip().lower() if service_tier is not None else None
-    effective_service_tier = None if normalized_service_tier in {"auto", "default"} else service_tier
-    if effective_service_tier is not None:
-        allowed_account_ids = (
-            registry.account_ids_for_model_service_tier(model, effective_service_tier)
-            if account_indexes_cover_selection
-            else None
-        )
-        if allowed_account_ids is not None:
-            if additional_quota_can_override_account_catalog and general_model_account_ids is not None:
-                allowed_plans = registry.plan_types_for_model_service_tier(model, effective_service_tier)
-                tier_filtered_accounts: list[Account] = []
-                for account in accounts:
-                    if account.id in general_model_account_ids:
-                        if account.id in allowed_account_ids:
-                            tier_filtered_accounts.append(account)
-                    elif allowed_plans is None or account_plan_matches_allowed(account.plan_type, allowed_plans):
-                        tier_filtered_accounts.append(account)
-                model_accounts = tier_filtered_accounts
-            else:
-                model_accounts = [account for account in model_accounts if account.id in allowed_account_ids]
-            return _ModelAccountFilterResult(
-                accounts=model_accounts,
-                general_model_account_ids=general_model_account_ids,
-                applied_service_tier=effective_service_tier,
-            )
-        allowed_plans = registry.plan_types_for_model_service_tier(model, effective_service_tier)
-    else:
-        allowed_plans = registry.plan_types_for_model(model)
-    if allowed_plans is not None:
-        model_accounts = [
-            account for account in model_accounts if account_plan_matches_allowed(account.plan_type, allowed_plans)
-        ]
-    return _ModelAccountFilterResult(
-        accounts=model_accounts,
-        general_model_account_ids=general_model_account_ids,
-        applied_service_tier=effective_service_tier,
-    )
-
-
-def _filter_accounts_for_model(
-    accounts: list[Account],
-    model: str,
-    *,
-    service_tier: str | None = None,
-) -> list[Account]:
-    return _filter_accounts_for_model_with_catalog_evidence(
+    return _filter_accounts_for_model_with_catalog_evidence_impl(
         accounts,
         model,
+        registry=get_model_registry(),
         service_tier=service_tier,
-    ).accounts
+        additional_quota_can_override_account_catalog=additional_quota_can_override_account_catalog,
+    )
 
 
 def _selectable_accounts(accounts: list[Account]) -> list[Account]:
-    return [
-        account
-        for account in accounts
-        if account.status not in (AccountStatus.REAUTH_REQUIRED, AccountStatus.DEACTIVATED, AccountStatus.PAUSED)
-    ]
-
-
-def _gated_limit_name_for_model(model: str | None) -> str | None:
-    return get_additional_quota_key_for_model_id(model)
-
-
-def _normalize_model_id(model: str) -> str:
-    return model.strip().lower()
-
-
-def _effective_model_service_tier(service_tier: str | None) -> str | None:
-    if service_tier is None:
-        return None
-    normalized_service_tier = canonical_service_tier_value(service_tier)
-    return None if normalized_service_tier in {"", "auto", "default"} else normalized_service_tier
-
-
-def _catalog_omission_quota_admission(
-    *,
-    account_id: str,
-    model: str | None,
-    service_tier: str | None,
-    additional_limit_name: str | None,
-    quota_admitted_catalog_omission_account_ids: frozenset[str],
-) -> CatalogOmissionQuotaAdmission | None:
-    if (
-        model is None
-        or additional_limit_name is not None
-        or account_id not in quota_admitted_catalog_omission_account_ids
-    ):
-        return None
-    quota_key = _gated_limit_name_for_model(model)
-    if quota_key is None:
-        return None
-    return CatalogOmissionQuotaAdmission(
-        normalized_model=_normalize_model_id(model),
-        canonical_quota_key=quota_key,
-        normalized_effective_service_tier=_effective_model_service_tier(service_tier),
-    )
+    return [account for account in accounts if account.status not in (AccountStatus.DEACTIVATED, AccountStatus.PAUSED)]
 
 
 def _mapped_model_has_registry_entry(model: str | None) -> bool:
-    if model is None:
-        return False
-    registry = get_model_registry()
-    plan_types_for_model = getattr(registry, "plan_types_for_model", None)
-    if not callable(plan_types_for_model):
-        return False
-    if plan_types_for_model(model):
-        return True
-    is_suppressed_model = getattr(registry, "is_suppressed_model", None)
-    return callable(is_suppressed_model) and is_suppressed_model(model)
+    return _mapped_model_has_registry_entry_impl(model, registry=get_model_registry())
 
 
 def _first_not_none(
@@ -3033,32 +2914,15 @@ def _first_not_none(
     return None
 
 
-def _clone_usage_history(entry: UsageHistory | AdditionalUsageHistory) -> UsageHistory | AdditionalUsageHistory:
-    if isinstance(entry, AdditionalUsageHistory):
-        data = {column.name: getattr(entry, column.name) for column in AdditionalUsageHistory.__table__.columns}
-        return AdditionalUsageHistory(**data)
-    data = {column.name: getattr(entry, column.name) for column in UsageHistory.__table__.columns}
-    return UsageHistory(**data)
-
-
-def _clone_standard_usage_history(entry: UsageHistory) -> UsageHistory:
-    data = {column.name: getattr(entry, column.name) for column in UsageHistory.__table__.columns}
-    return UsageHistory(**data)
-
-
 def _clone_selection_inputs(selection_inputs: SelectionInputs) -> SelectionInputs:
     return _SelectionInputs(
         accounts=[_clone_account(account) for account in selection_inputs.accounts],
-        latest_primary={
-            account_id: _clone_usage_history(entry) for account_id, entry in selection_inputs.latest_primary.items()
-        },
+        standard_windows=dict(selection_inputs.standard_windows),
+        latest_primary={account_id: clone_row(entry) for account_id, entry in selection_inputs.latest_primary.items()},
         latest_secondary={
-            account_id: _clone_usage_history(entry) for account_id, entry in selection_inputs.latest_secondary.items()
+            account_id: clone_row(entry) for account_id, entry in selection_inputs.latest_secondary.items()
         },
-        latest_monthly={
-            account_id: _clone_standard_usage_history(entry)
-            for account_id, entry in selection_inputs.latest_monthly.items()
-        },
+        latest_monthly={account_id: clone_row(entry) for account_id, entry in selection_inputs.latest_monthly.items()},
         continuity_owner_candidates=(
             None
             if selection_inputs.continuity_owner_candidates is None
@@ -3084,98 +2948,19 @@ def _clone_selection_inputs(selection_inputs: SelectionInputs) -> SelectionInput
         quota_admitted_catalog_omission_account_ids=frozenset(
             selection_inputs.quota_admitted_catalog_omission_account_ids
         ),
-    )
-
-
-async def _latest_additional_by_key(
-    additional_usage_repo,
-    quota_key: str,
-    window: str,
-    *,
-    account_ids: list[str] | None = None,
-    since: datetime | None = None,
-) -> dict[str, AdditionalUsageHistory]:
-    resolved_quota_key = canonicalize_additional_quota_key(
-        quota_key=quota_key,
-        limit_name=quota_key,
-    )
-    if resolved_quota_key is None:
-        return {}
-    return await additional_usage_repo.latest_by_quota_key(
-        resolved_quota_key,
-        window,
-        account_ids=account_ids,
-        since=since,
+        standard_latest_primary=quota_recovery.clone_usage_map(selection_inputs.standard_latest_primary),
+        standard_latest_secondary=quota_recovery.clone_usage_map(selection_inputs.standard_latest_secondary),
     )
 
 
 def _additional_usage_fresh_since(now: datetime | None = None) -> datetime:
     current_time = now or utcnow()
-    interval_seconds = max(_usage_refresh_interval_seconds() * 2, 180)
-    return current_time - timedelta(seconds=interval_seconds)
+    return current_time - timedelta(seconds=usage_freshness_horizon_seconds())
 
 
-def _additional_quota_eligibility(
-    *,
-    account_id: str,
-    account_plan_type: str | None,
-    quota_key: str | None,
-    explicit_limit: bool = False,
-    require_fresh_evidence: bool = False,
-    latest_primary: dict[str, AdditionalUsageHistory],
-    latest_secondary: dict[str, AdditionalUsageHistory],
-    fresh_primary: dict[str, AdditionalUsageHistory],
-    fresh_secondary: dict[str, AdditionalUsageHistory],
-) -> str:
-    latest_primary_entry = latest_primary.get(account_id)
-    latest_secondary_entry = latest_secondary.get(account_id)
-    primary_entry = fresh_primary.get(account_id)
-    secondary_entry = fresh_secondary.get(account_id)
-
-    if (
-        not require_fresh_evidence
-        and not explicit_limit
-        and not _additional_quota_applies_to_plan(quota_key=quota_key, plan_type=account_plan_type)
-    ):
-        return "eligible"
-
-    if latest_primary_entry is None and latest_secondary_entry is None:
-        return "data_unavailable"
-    if latest_primary_entry is not None and primary_entry is None:
-        return "data_unavailable"
-    if latest_secondary_entry is not None and secondary_entry is None:
-        return "data_unavailable"
-
-    if primary_entry is not None and _additional_usage_is_exhausted(primary_entry):
-        return "quota_exhausted"
-    if secondary_entry is not None and _additional_usage_is_exhausted(secondary_entry):
-        return "quota_exhausted"
-    return "eligible"
-
-
-def _additional_quota_applies_to_plan(*, quota_key: str | None, plan_type: str | None) -> bool:
-    definition = get_additional_quota_definition(quota_key)
-    if definition is None or definition.applies_to_plans is None:
-        return True
-    normalized_plan = normalize_account_plan_type(plan_type)
-    if normalized_plan is None:
-        return True
-    if normalized_plan in definition.applies_to_plans:
-        return True
-    return normalized_plan not in _ADDITIONAL_QUOTA_EXEMPT_PLAN_TYPES
-
-
-def _additional_usage_is_exhausted(entry: AdditionalUsageHistory) -> bool:
-    if entry.used_percent is None:
-        return False
-    if entry.reset_at is not None and int(entry.reset_at) <= int(time.time()):
-        return False
-    return float(entry.used_percent) >= 100.0
-
-
-def _is_upstream_circuit_breaker_open() -> bool:
-    settings = get_settings()
-    if not getattr(settings, "circuit_breaker_enabled", False):
+def _is_upstream_circuit_breaker_open(circuit_breaker_enabled: bool) -> bool:
+    # C2-3 resilience toggles: the caller resolved the flag from its snapshot.
+    if not circuit_breaker_enabled:
         return False
     return are_all_account_circuit_breakers_open()
 

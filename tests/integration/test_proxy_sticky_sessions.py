@@ -23,6 +23,7 @@ from app.modules.proxy._service.realtime_live import (
     _REALTIME_CALL_AFFINITY_MAX_AGE_SECONDS,
     realtime_call_affinity_key,
 )
+from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.affinity import _codex_backend_identity, _codex_session_selection_key
 from app.modules.usage.repository import UsageRepository
 
@@ -93,7 +94,6 @@ def _install_proxy_settings_cache(
     prefer_earlier_reset_accounts: bool = False,
     openai_cache_affinity_max_age_seconds: int = 300,
     sticky_reallocation_budget_threshold_pct: float = 95.0,
-    openai_prompt_cache_key_derivation_enabled: bool = True,
     proxy_request_budget_seconds: float = 75.0,
 ) -> None:
     settings = SimpleNamespace(
@@ -101,28 +101,21 @@ def _install_proxy_settings_cache(
         sticky_threads_enabled=sticky_threads_enabled,
         openai_cache_affinity_max_age_seconds=openai_cache_affinity_max_age_seconds,
         sticky_reallocation_budget_threshold_pct=sticky_reallocation_budget_threshold_pct,
-        openai_prompt_cache_key_derivation_enabled=openai_prompt_cache_key_derivation_enabled,
         routing_strategy="usage_weighted",
         proxy_request_budget_seconds=proxy_request_budget_seconds,
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,
-        upstream_compact_timeout_seconds=None,
         upstream_stream_transport="auto",
         trace_channels=frozenset(),
         http_responses_session_bridge_enabled=False,
         http_responses_session_bridge_instance_id="sticky-session-test",
-        http_responses_session_bridge_idle_ttl_seconds=120.0,
-        http_responses_session_bridge_codex_idle_ttl_seconds=900.0,
         http_responses_session_bridge_max_sessions=128,
         http_responses_session_bridge_queue_limit=8,
         http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
         http_responses_session_bridge_gateway_safe_mode=False,
-        proxy_token_refresh_limit=32,
-        proxy_upstream_websocket_connect_limit=64,
         proxy_account_stream_recovery_reserve=1,
         proxy_api_key_fair_share_congestion_threshold_pct=0,
         proxy_response_create_limit=64,
-        proxy_compact_response_create_limit=16,
     )
     monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
@@ -735,7 +728,6 @@ async def test_codex_goal_restart_cannot_retire_owner_outside_api_key_scope(
     _install_proxy_settings_cache(
         monkeypatch,
         sticky_threads_enabled=False,
-        proxy_request_budget_seconds=0.05,
     )
 
     async def fail_stream(*args, **kwargs):
@@ -788,7 +780,10 @@ async def test_codex_goal_restart_cannot_retire_owner_outside_api_key_scope(
 
 
 @pytest.mark.asyncio
-async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monkeypatch):
+@pytest.mark.parametrize("error_code", ["rate_limit_exceeded", "usage_limit_reached"])
+async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monkeypatch, error_code):
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
     await _set_routing_settings(async_client, sticky_threads_enabled=True)
     encryptor = TokenEncryptor()
     now = utcnow()
@@ -843,18 +838,26 @@ async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monk
 
     async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kwargs):
         seen.append(account_id)
+        assert payload.model == "gpt-5.6-sol"
+        assert payload.reasoning is not None
+        assert payload.reasoning.effort == "xhigh"
         if account_id == acc_a.id:
-            yield (
-                'data: {"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded",'
-                '"message":"slow down"}}}\n\n'
-            )
+            event = {
+                "type": "response.failed",
+                "response": {
+                    "error": {"code": error_code, "message": "usage limit reached", "resets_at": now_epoch + 3600}
+                },
+            }
+            yield f"data: {json.dumps(event)}\n\n"
             return
         yield 'data: {"type":"response.completed","response":{"id":"resp_ok"}}\n\n'
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr("time.time", lambda: float(now_epoch))
 
     payload = {
-        "model": "gpt-5.1",
+        "model": "gpt-5.6-sol",
+        "reasoning": {"effort": "xhigh"},
         "instructions": "hi",
         "input": [],
         "stream": True,
@@ -865,6 +868,62 @@ async def test_proxy_sticky_switches_when_pinned_rate_limited(async_client, monk
 
     # First attempt is pinned acc_a, which rate limits; retry should switch to acc_b and update stickiness.
     assert seen[:2] == [acc_a.id, acc_b.id]
+
+    # A fresh usage sample is not proof the upstream block ended. Reconnects
+    # must not revive the soft-sticky owner while its weekly quota is exhausted.
+    reconnect_epoch = now_epoch + 5
+    reconnect_at = datetime.fromtimestamp(reconnect_epoch, tz=timezone.utc).replace(tzinfo=None)
+    monkeypatch.setattr("time.time", lambda: float(reconnect_epoch))
+    async with SessionLocal() as session:
+        usage_repo = UsageRepository(session)
+        await usage_repo.add_entry(
+            account_id=acc_a.id,
+            used_percent=10.0,
+            window="primary",
+            reset_at=now_epoch + 3600,
+            window_minutes=300,
+            recorded_at=reconnect_at,
+        )
+        await usage_repo.add_entry(
+            account_id=acc_a.id,
+            used_percent=100.0,
+            window="secondary",
+            reset_at=now_epoch + 5 * 24 * 3600,
+            window_minutes=10080,
+            recorded_at=reconnect_at,
+        )
+        sticky_repo = StickySessionsRepository(session)
+        await sticky_repo.upsert(
+            "thread_rl",
+            acc_a.id,
+            kind=StickySessionKind.PROMPT_CACHE,
+        )
+        assert (
+            await sticky_repo.get_account_id(
+                "thread_rl",
+                kind=StickySessionKind.PROMPT_CACHE,
+            )
+            == acc_a.id
+        )
+    seen.clear()
+    get_account_selection_cache().invalidate()
+    response = await async_client.post("/backend-api/codex/responses", json=payload)
+    assert response.status_code == 200
+    assert "response.completed" in response.text
+    assert seen == [acc_b.id]
+    async with SessionLocal() as session:
+        persisted_acc_a = await AccountsRepository(session).get_by_id(acc_a.id)
+        assert persisted_acc_a is not None
+        assert persisted_acc_a.status == AccountStatus.RATE_LIMITED
+        assert persisted_acc_a.reset_at is not None
+        assert persisted_acc_a.blocked_at is not None
+        assert (
+            await StickySessionsRepository(session).get_account_id(
+                "thread_rl",
+                kind=StickySessionKind.PROMPT_CACHE,
+            )
+            == acc_b.id
+        )
 
 
 @pytest.mark.asyncio
@@ -2013,7 +2072,57 @@ async def test_v1_auto_derived_key_stable_across_turns(async_client, monkeypatch
 
     await async_client.post("/v1/responses", json=turn2)
 
-    assert seen == ["acc_turn_a", "acc_turn_a"]
+    # Turn 2 shares exactly one item with turn 1, which is below the anchor
+    # overlap floor (`thread_anchors._MIN_OVERLAP_ITEMS`): a one-item opening is
+    # the weakest possible evidence and is what parallel workers of one agent
+    # share, so it must not carry a key. This turn therefore re-derives and
+    # follows usage to the cheaper account. That is the deliberate cost of the
+    # false-merge guard, paid on the smallest body of the thread's life.
+    assert seen == ["acc_turn_a", "acc_turn_b"]
+
+    turn3 = {
+        "model": "gpt-5.1",
+        "input": [
+            *turn2["input"],
+            {"role": "assistant", "content": "Added logging."},
+            {"role": "user", "content": "now add tests"},
+        ],
+        "stream": True,
+    }
+    await async_client.post("/v1/responses", json=turn3)
+    assert seen == ["acc_turn_a", "acc_turn_b", "acc_turn_b"]
+
+    # Turn 3 recorded five items, so turn 4 clears the floor and must hold its
+    # key -- and therefore its account -- even once that account is the
+    # expensive one.
+    async with SessionLocal() as session:
+        usage_repo = UsageRepository(session)
+        await usage_repo.add_entry(
+            account_id=acc_a_id,
+            used_percent=5.0,
+            window="primary",
+            reset_at=now_epoch + 3600,
+            window_minutes=300,
+        )
+        await usage_repo.add_entry(
+            account_id=acc_b_id,
+            used_percent=95.0,
+            window="primary",
+            reset_at=now_epoch + 3600,
+            window_minutes=300,
+        )
+
+    turn4 = {
+        "model": "gpt-5.1",
+        "input": [
+            *turn3["input"],
+            {"role": "assistant", "content": "Tests added."},
+            {"role": "user", "content": "ship it"},
+        ],
+        "stream": True,
+    }
+    await async_client.post("/v1/responses", json=turn4)
+    assert seen == ["acc_turn_a", "acc_turn_b", "acc_turn_b", "acc_turn_b"]
 
 
 @pytest.mark.asyncio
@@ -3121,3 +3230,62 @@ async def test_sticky_refresh_skip_never_clobbers_concurrent_rebind(db_setup):
     async with SessionLocal() as session:
         final = await StickySessionsRepository(session).get_account_id(key, kind=StickySessionKind.PROMPT_CACHE)
         assert final == "acc_skip_new"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_retires_derived_prompt_cache_rows_and_keeps_client_sticky_threads(db_setup):
+    """The cleanup pass must not delete a `sticky_thread` row by key prefix.
+
+    Every proxy-derived prompt-cache key -- the retired `{model_class}-...`
+    shape and the current `v2t-` shape alike -- is written as a `prompt_cache`
+    row, because the derivation only runs when cache affinity is enabled and
+    that is the branch choosing `prompt_cache`. `purge_prompt_cache_before`
+    already retires both. A `sticky_thread` row whose key merely *looks* like
+    one of those shapes is client-supplied, and `sticky_thread` has no TTL by
+    design.
+    """
+    from sqlalchemy import select
+
+    from app.db.models import StickySession
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+    from app.modules.sticky_sessions.cleanup_scheduler import StickySessionCleanupScheduler
+
+    encryptor = TokenEncryptor()
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(
+            Account(
+                id="acc_sweep_guard",
+                email="sweep-guard@example.com",
+                plan_type="plus",
+                access_token_encrypted=encryptor.encrypt("access"),
+                refresh_token_encrypted=encryptor.encrypt("refresh"),
+                id_token_encrypted=encryptor.encrypt("id"),
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+                deactivation_reason=None,
+            )
+        )
+
+    client_thread_keys = ("codex-client-supplied", "std-client-supplied", "v2t-client-supplied")
+    derived_prompt_cache_keys = ("v2t-std-abcdefghijkl-0123456789abcdef", "codex-abcdefghijkl-deadbeef")
+    async with SessionLocal() as session:
+        repo = StickySessionsRepository(session)
+        for key in client_thread_keys:
+            await repo.upsert(key, "acc_sweep_guard", kind=StickySessionKind.STICKY_THREAD)
+        for key in derived_prompt_cache_keys:
+            await repo.upsert(key, "acc_sweep_guard", kind=StickySessionKind.PROMPT_CACHE)
+        await session.execute(
+            update(StickySession)
+            .where(StickySession.key.in_((*client_thread_keys, *derived_prompt_cache_keys)))
+            .values(updated_at=utcnow() - timedelta(hours=6))
+        )
+        await session.commit()
+
+    scheduler = StickySessionCleanupScheduler(interval_seconds=300, enabled=True)
+    await scheduler._cleanup_as_leader()
+
+    async with SessionLocal() as session:
+        remaining = set((await session.execute(select(StickySession.key))).scalars())
+
+    assert set(client_thread_keys) <= remaining, "a client-supplied sticky_thread row was swept by key prefix"
+    assert not set(derived_prompt_cache_keys) & remaining, "derived prompt_cache rows should expire at the TTL"

@@ -16,12 +16,14 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.core.balancer import AccountState, RoutingCost, RoutingCostsByAccount, RoutingStrategy
+from app.core.clock import REAL_CLOCK, Clock
 from app.db.models import Account, AccountStatus, StickySessionKind
 from app.modules.proxy._load_balancer.sticky_selection import (
     _STICKY_EXISTING_UNSET,
     _sticky_refresh_write_skippable,
 )
 from app.modules.proxy.load_balancer import LoadBalancer
+from tests.simulation.virtual_time import VirtualClock
 
 pytestmark = pytest.mark.unit
 
@@ -84,6 +86,8 @@ async def _invoke_stickiness(
     routing_costs_by_account_id: RoutingCostsByAccount | None = None,
     sticky_refresh_skip_deadline: datetime | None = None,
     sticky_existing_account_id: str | None | object = _STICKY_EXISTING_UNSET,
+    hard_owner_pool: bool = False,
+    clock: Clock = REAL_CLOCK,
 ):
     """Wrapper that calls production LoadBalancer._select_with_stickiness.
 
@@ -95,7 +99,7 @@ async def _invoke_stickiness(
     async def mock_repo_factory():
         yield AsyncMock()
 
-    lb = LoadBalancer(mock_repo_factory)
+    lb = LoadBalancer(mock_repo_factory, clock=clock)
     account_map = {s.account_id: cast(Account, AsyncMock()) for s in states}
 
     outcome = await lb._select_with_stickiness(
@@ -116,6 +120,7 @@ async def _invoke_stickiness(
         routing_costs_by_account_id=routing_costs_by_account_id,
         sticky_refresh_skip_deadline=sticky_refresh_skip_deadline,
         sticky_existing_account_id=sticky_existing_account_id,
+        hard_owner_pool=hard_owner_pool,
     )
     # Mirror the production persist site (run_sticky_selection_path): a pure
     # same-owner freshness rewrite is omitted only after revalidating its
@@ -181,6 +186,24 @@ async def test_all_accounts_unavailable_does_not_overwrite_sticky():
     )
 
     assert result.account is None
+    repo.upsert.assert_not_called()
+    repo.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_expired_reauth_sticky_owner_falls_back_without_rebinding_prompt_cache():
+    expired = AccountState(
+        "a",
+        AccountStatus.REAUTH_REQUIRED,
+        access_token_expires_at=time.time() - 1,
+    )
+    fallback = _active("b")
+    repo = _make_sticky_repo(existing_account_id="a")
+
+    result = await _invoke_stickiness([expired, fallback], "key1", repo)
+
+    assert result.account is not None
+    assert result.account.account_id == "b"
     repo.upsert.assert_not_called()
     repo.delete.assert_not_called()
 
@@ -552,6 +575,24 @@ async def test_grace_period_returns_pinned_when_reset_imminent():
 
 
 @pytest.mark.asyncio
+async def test_grace_period_uses_injected_selection_clock():
+    clock = VirtualClock(epoch_value=time.time() + 1_000_000.0)
+    acc_a = _rate_limited("a", reset_at=clock.time() + 5.0)
+    acc_b = _active("b")
+    repo = _make_sticky_repo(existing_account_id="a")
+
+    result = await _invoke_stickiness(
+        [acc_a, acc_b],
+        "key-injected-clock",
+        repo,
+        clock=clock,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "a"
+
+
+@pytest.mark.asyncio
 async def test_grace_period_keeps_rate_limited_pinned_account_even_when_usage_is_100_pct():
     now = time.time()
     acc_a = _rate_limited("a", reset_at=now + 5, used_percent=100.0)
@@ -690,8 +731,8 @@ async def test_paused_pinned_account_persists_fallback():
 
 
 @pytest.mark.asyncio
-async def test_reauth_required_pinned_account_persists_fallback():
-    """REAUTH_REQUIRED is hard-blocked — same rebind behaviour as PAUSED."""
+async def test_reauth_required_pinned_account_preserves_owner():
+    """REAUTH_REQUIRED keeps the existing request-routable owner."""
     acc_a = AccountState("a", AccountStatus.REAUTH_REQUIRED, deactivation_reason="token expired")
     acc_b = _active("b")
     repo = _make_sticky_repo(existing_account_id="a")
@@ -704,8 +745,8 @@ async def test_reauth_required_pinned_account_persists_fallback():
     )
 
     assert result.account is not None
-    assert result.account.account_id == "b"
-    repo.upsert.assert_called_once_with("key1", "b", kind=StickySessionKind.PROMPT_CACHE)
+    assert result.account.account_id == "a"
+    repo.upsert.assert_called_once_with("key1", "a", kind=StickySessionKind.PROMPT_CACHE)
 
 
 # ---------------------------------------------------------------------------
@@ -1275,3 +1316,127 @@ def test_refresh_write_skippable_guards_seed_and_delete_and_deadline():
     # Mutations without an observed deadline always write through.
     plain = _StickyMutation(account_id="a")
     assert _sticky_refresh_write_skippable(plain, initialize_seed_key=None) is False
+
+
+@pytest.mark.asyncio
+async def test_hard_owner_pool_admits_backed_off_owner_through_stickiness():
+    """The bridge path narrows ``states`` to the required owner before this runs.
+
+    That pool never reaches the ``hard_sticky`` branch, so without
+    ``hard_owner_pool`` its sole account's transient backoff surfaces as
+    ``continuity_owner_unavailable`` with "No available accounts".
+    """
+    now = time.time()
+    owner = AccountState(
+        "owner",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        error_count=5,
+        last_error_at=now - 60,
+    )
+    repo = _make_sticky_repo("owner")
+
+    without = await _invoke_stickiness([owner], "k", repo, sticky_existing_account_id="owner")
+    assert without.account is None
+
+    owner_again = AccountState(
+        "owner",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        error_count=5,
+        last_error_at=now - 60,
+    )
+    with_flag = await _invoke_stickiness(
+        [owner_again],
+        "k",
+        _make_sticky_repo("owner"),
+        sticky_existing_account_id="owner",
+        hard_owner_pool=True,
+    )
+    assert with_flag.account is not None
+    assert with_flag.account.account_id == "owner"
+
+
+@pytest.mark.asyncio
+async def test_hard_owner_pool_keeps_healthy_sibling_preference():
+    now = time.time()
+    backed_off = AccountState(
+        "backed_off",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        error_count=5,
+        last_error_at=now - 60,
+    )
+    healthy = AccountState("healthy", AccountStatus.ACTIVE, used_percent=50.0)
+
+    outcome = await _invoke_stickiness(
+        [backed_off, healthy],
+        "k",
+        _make_sticky_repo(None),
+        hard_owner_pool=True,
+    )
+
+    assert outcome.account is not None
+    assert outcome.account.account_id == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_hard_owner_pool_retains_backed_off_pinned_owner():
+    """The pinned-owner retention path is a third single-account pool.
+
+    A resumed conversation arrives as a follow_up whose sticky row already
+    names the owner, so selection retains the pin rather than taking the
+    seed-preference or no-sticky branch. That retention call also disabled
+    the backoff fallback, so the owner's transient backoff failed the turn
+    with ``continuity_owner_unavailable`` / "No available accounts".
+    """
+    now = time.time()
+
+    def _owner() -> AccountState:
+        return AccountState(
+            "owner",
+            AccountStatus.ACTIVE,
+            used_percent=5.0,
+            error_count=5,
+            last_error_at=now - 60,
+        )
+
+    without = await _invoke_stickiness(
+        [_owner()],
+        "k",
+        _make_sticky_repo("owner"),
+        sticky_existing_account_id="owner",
+    )
+    assert without.account is None
+
+    with_flag = await _invoke_stickiness(
+        [_owner()],
+        "k",
+        _make_sticky_repo("owner"),
+        sticky_existing_account_id="owner",
+        hard_owner_pool=True,
+    )
+    assert with_flag.account is not None
+    assert with_flag.account.account_id == "owner"
+
+
+@pytest.mark.asyncio
+async def test_hard_owner_pool_does_not_retain_a_persistently_blocked_owner():
+    now = time.time()
+    owner = AccountState(
+        "owner",
+        AccountStatus.PAUSED,
+        used_percent=5.0,
+        error_count=5,
+        last_error_at=now - 60,
+    )
+
+    outcome = await _invoke_stickiness(
+        [owner],
+        "k",
+        _make_sticky_repo("owner"),
+        sticky_existing_account_id="owner",
+        hard_owner_pool=True,
+    )
+
+    assert outcome.account is None

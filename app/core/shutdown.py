@@ -20,6 +20,18 @@ _lifespan_completed: bool = False
 _bridge_drain_active: bool = False
 _in_flight: int = 0
 _control_plane_task_admission_open: bool = True
+_post_drain_cleanup_timeout_seconds: float | None = None
+_pending_http_client_closes: set[asyncio.Task[None]] = set()
+
+
+def track_http_client_close(task: asyncio.Task[None]) -> None:
+    _pending_http_client_closes.add(task)
+    task.add_done_callback(_pending_http_client_closes.discard)
+
+
+def pending_http_client_closes() -> set[asyncio.Task[None]]:
+    loop = asyncio.get_running_loop()
+    return {task for task in _pending_http_client_closes if task.get_loop() is loop and not task.done()}
 
 
 def _effective_drain_deadline() -> float | None:
@@ -38,6 +50,7 @@ def reset() -> None:
     global _shutdown_deadline_candidates
     global _server_start_pending, _lifespan_completed
     global _bridge_drain_active, _in_flight, _control_plane_task_admission_open
+    global _post_drain_cleanup_timeout_seconds
     _draining = False
     _drain_deadline = None
     _drain_started = False
@@ -48,6 +61,7 @@ def reset() -> None:
     _bridge_drain_active = False
     _in_flight = 0
     _control_plane_task_admission_open = True
+    _post_drain_cleanup_timeout_seconds = None
 
 
 def prepare_server_start() -> None:
@@ -221,8 +235,40 @@ def stop_drain() -> bool:
     return not _shutdown_committed
 
 
+def drain_deadline_monotonic() -> float | None:
+    """Return the active process drain's absolute monotonic deadline, if set."""
+
+    return _effective_drain_deadline()
+
+
 def remaining_drain_timeout_seconds() -> float | None:
-    deadline = _effective_drain_deadline()
+    deadline = drain_deadline_monotonic()
+    if deadline is None:
+        return None
+    return max(deadline - time.monotonic(), 0.0)
+
+
+def set_post_drain_cleanup_timeout_seconds(timeout_seconds: float) -> None:
+    """Publish the fixed cleanup reserve belonging to the server shutdown."""
+
+    global _post_drain_cleanup_timeout_seconds
+    _post_drain_cleanup_timeout_seconds = max(float(timeout_seconds), 0.0)
+
+
+def post_drain_cleanup_deadline_monotonic() -> float | None:
+    """Return the absolute drain-plus-reserve deadline, when configured."""
+
+    deadline = drain_deadline_monotonic()
+    reserve = _post_drain_cleanup_timeout_seconds
+    if deadline is None or reserve is None:
+        return None
+    return deadline + reserve
+
+
+def remaining_post_drain_cleanup_timeout_seconds() -> float | None:
+    """Return the unused portion of the shared drain-plus-reserve deadline."""
+
+    deadline = post_drain_cleanup_deadline_monotonic()
     if deadline is None:
         return None
     return max(deadline - time.monotonic(), 0.0)

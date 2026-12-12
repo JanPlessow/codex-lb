@@ -9,17 +9,29 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
 
 from app.core.clients.proxy import ProxyResponseError
+from app.core.config.dashboard_overrides import dashboard_overrides_bound
+from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
 from app.core.errors import openai_error
 from app.core.openai.model_registry import ReasoningLevel, UpstreamModel, get_model_registry
 from app.core.types import JsonValue
 from app.core.utils.time import naive_utc_to_epoch, utcnow
-from app.db.models import Account, AccountStatus, AutomationJob, AutomationRun
+from app.db.models import Account, AccountStatus, AutomationJob, AutomationRun, DashboardSettings
 from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
-from app.modules.automations.repository import AutomationsRepository
-from app.modules.automations.service import AutomationsService, _manual_slot_key, _scheduled_slot_key
+from app.modules.automations.repository import (
+    AutomationsRepository,
+    effective_compact_request_budget_seconds,
+    run_stale_started_before,
+)
+from app.modules.automations.service import (
+    AutomationsService,
+    _manual_slot_key,
+    _scheduled_cycle_key,
+    _scheduled_slot_key,
+)
 from app.modules.request_logs.repository import RequestLogsRepository
+from app.modules.settings.repository import SettingsRepository
 
 pytestmark = pytest.mark.integration
 
@@ -259,7 +271,7 @@ async def test_automations_write_endpoints_require_dashboard_write_access(app_in
             session_payload = session_response.json()
             assert session_payload["authenticated"] is True
             assert session_payload["role"] == "guest"
-            assert session_payload["permissions"] == ["read"]
+            assert session_payload["permissions"] == ["read", "accounts:read:all", "dashboard:read:all"]
 
             list_response = await remote_client.get("/api/automations")
             assert list_response.status_code == 200
@@ -473,7 +485,15 @@ async def test_automations_run_now_aliases_ultra_reasoning_to_max_on_wire(async_
 
     async def _fake_compact(request, *_args, **_kwargs):
         compact_requests.append(request)
-        return SimpleNamespace(id="resp-ultra-wire-alias")
+        return SimpleNamespace(
+            id="resp-ultra-wire-alias",
+            usage=SimpleNamespace(
+                input_tokens=100_000,
+                output_tokens=0,
+                input_tokens_details=SimpleNamespace(cached_tokens=20_000, cache_write_tokens=37_000),
+                output_tokens_details=None,
+            ),
+        )
 
     monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
 
@@ -531,6 +551,8 @@ async def test_automations_run_now_aliases_ultra_reasoning_to_max_on_wire(async_
         assert len(matching_logs) == 1
         assert matching_logs[0].model == "gpt-5.6-sol"
         assert matching_logs[0].reasoning_effort == "max"
+        assert matching_logs[0].cache_write_input_tokens == 37_000
+        assert matching_logs[0].cost_usd == pytest.approx(0.365)
 
 
 @pytest.mark.asyncio
@@ -595,7 +617,8 @@ async def test_automations_run_now_times_out_hung_compact_ping(async_client, mon
     compact_call_started = asyncio.Event()
     compact_call_cancelled = asyncio.Event()
 
-    monkeypatch.setenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", "0.01")
+    # Leave room for claim setup so this exercises cancellation of an in-flight request.
+    monkeypatch.setenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", "0.5")
     get_settings.cache_clear()
 
     async def _hung_compact(*_args, **_kwargs):
@@ -635,6 +658,58 @@ async def test_automations_run_now_times_out_hung_compact_ping(async_client, mon
     assert run_payload["errorMessage"] == "Automation ping failed"
     assert compact_call_started.is_set()
     await asyncio.wait_for(compact_call_cancelled.wait(), timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_automations_run_now_records_predispatch_expiry_without_request_log(async_client, monkeypatch):
+    from app.core.config.settings import get_settings
+
+    account = (await _create_accounts("auto-claim-expired"))[0]
+    started_at = utcnow()
+    elapsed = 0.0
+    dispatched = False
+    monkeypatch.setenv("CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS", "1")
+    get_settings.cache_clear()
+    monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    async def slow_route(*_args, **_kwargs):
+        nonlocal elapsed
+        elapsed += 1.25
+        return None
+
+    async def record_compact(*_args, **_kwargs):
+        nonlocal dispatched
+        dispatched = True
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service._resolve_upstream_route_for_account", slow_route)
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", record_compact)
+    create_response = await async_client.post(
+        "/api/automations",
+        json={
+            "name": "Expired automation claim",
+            "enabled": False,
+            "schedule": {
+                "type": "daily",
+                "time": "05:00",
+                "timezone": "UTC",
+                "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            },
+            "model": "gpt-5.3-codex",
+            "prompt": "ping",
+            "accountIds": [account.id],
+        },
+    )
+    assert create_response.status_code == 200
+
+    run_response = await async_client.post(f"/api/automations/{create_response.json()['id']}/run-now")
+    assert run_response.status_code == 202
+    assert run_response.json()["status"] == "failed"
+    assert not dispatched
+    async with SessionLocal() as session:
+        logs = (await RequestLogsRepository(session).list_recent(limit=200, since=started_at)).logs
+    assert [log for log in logs if log.transport == "automation" and log.account_id == account.id] == []
+    assert run_response.json()["errorCode"] == "automation_claim_expired"
 
 
 @pytest.mark.asyncio
@@ -3636,6 +3711,72 @@ async def test_automations_scheduler_skips_ineligible_snapshot_accounts_without_
 
 
 @pytest.mark.asyncio
+async def test_scheduler_retry_uses_claim_wide_deadline(db_setup, monkeypatch):
+    del db_setup
+    accounts = await _create_accounts("auto-deadline-a", "auto-deadline-b")
+    now = utcnow().replace(second=1, microsecond=0)
+    due_slot = now.replace(second=0, microsecond=0)
+    calls: list[str] = []
+    timeouts: list[float] = []
+    elapsed = 0.0
+    monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: elapsed))
+
+    async def recording_wait_for(awaitable, timeout):
+        timeouts.append(timeout)
+        return await asyncio.wait_for(awaitable, timeout)
+
+    monkeypatch.setattr("app.modules.automations.service.asyncio", SimpleNamespace(wait_for=recording_wait_for))
+
+    async def fake_compact(*_args, **kwargs):
+        nonlocal elapsed
+        calls.append(kwargs["account_id"])
+        if len(calls) == 1:
+            elapsed += 0.25
+            raise ProxyResponseError(429, openai_error("usage_limit_reached", "limit"))
+        if len(calls) == 2:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                elapsed += 0.125
+                raise
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", fake_compact)
+    async with SessionLocal() as session:
+        repository = AutomationsRepository(session)
+        service = AutomationsService(repository, AccountsRepository(session))
+        job = await repository.create_job(
+            name="Claim deadline",
+            enabled=True,
+            include_paused_accounts=False,
+            schedule_type="daily",
+            schedule_time=due_slot.strftime("%H:%M"),
+            schedule_timezone="UTC",
+            schedule_days=["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            schedule_threshold_minutes=0,
+            model="gpt-5.3-codex",
+            reasoning_effort=None,
+            prompt="ping",
+            account_ids=[account.id for account in accounts],
+        )
+        await _set_job_updated_at(job.id, due_slot)
+        executed = await service.run_due_jobs(
+            now_utc=now, dashboard_settings=DashboardSettings(compact_request_budget_seconds=0.375)
+        )
+        runs = await repository.list_runs_for_cycle_key(cycle_key=_scheduled_cycle_key(job.id, due_slot))
+
+    assert executed == 2
+    assert calls == [accounts[0].chatgpt_account_id, accounts[1].chatgpt_account_id, accounts[1].chatgpt_account_id]
+    assert timeouts == [0.375, 0.125, 0.375]
+    assert sorted(run.status for run in runs) == ["failed", "success"]
+    first_claim = next(run for run in runs if run.status == "failed")
+    second_claim = next(run for run in runs if run.status == "success")
+    assert first_claim.attempt_count == 2
+    assert second_claim.attempt_count == 1
+    assert second_claim.started_at == now + timedelta(seconds=0.375)
+
+
+@pytest.mark.asyncio
 async def test_automations_scheduler_fails_over_for_retryable_forced_cycle_slot_failure(
     async_client,
     monkeypatch,
@@ -4364,7 +4505,11 @@ async def test_automations_manual_cycle_reclaims_timed_out_claimed_run(async_cli
     accounts = await _create_accounts("auto-manual-stale-active-a")
     now = utcnow().replace(second=0, microsecond=0)
     scheduled_for = now - timedelta(hours=3)
-    claimed_started_at = now - timedelta(hours=2)
+    claimed_started_at = run_stale_started_before(
+        now_utc=now,
+        claim_budget_seconds=effective_compact_request_budget_seconds(),
+        fallback_budget_seconds=effective_compact_request_budget_seconds(),
+    ) - timedelta(seconds=1)
     called_chatgpt_account_ids: list[str | None] = []
 
     async def _fake_compact(*_args, **kwargs):
@@ -4503,7 +4648,11 @@ async def test_automations_scheduled_cycle_reclaims_claimed_ineligible_run(async
     accounts = await _create_accounts("auto-scheduled-stale-ineligible-a", "auto-scheduled-stale-fallback-a")
     now = utcnow().replace(second=0, microsecond=0)
     scheduled_for = now - timedelta(hours=3)
-    claimed_started_at = now - timedelta(hours=2)
+    claimed_started_at = run_stale_started_before(
+        now_utc=now,
+        claim_budget_seconds=effective_compact_request_budget_seconds(),
+        fallback_budget_seconds=effective_compact_request_budget_seconds(),
+    ) - timedelta(seconds=1)
     called_chatgpt_account_ids: list[str | None] = []
 
     async def _fake_compact(*_args, **kwargs):
@@ -4574,7 +4723,11 @@ async def test_automations_scheduled_cycle_reclaims_timed_out_claimed_run(async_
     accounts = await _create_accounts("auto-scheduled-stale-active-a")
     now = utcnow().replace(second=0, microsecond=0)
     scheduled_for = now - timedelta(hours=3)
-    claimed_started_at = now - timedelta(hours=2)
+    claimed_started_at = run_stale_started_before(
+        now_utc=now,
+        claim_budget_seconds=effective_compact_request_budget_seconds(),
+        fallback_budget_seconds=effective_compact_request_budget_seconds(),
+    ) - timedelta(seconds=1)
     called_chatgpt_account_ids: list[str | None] = []
 
     async def _fake_compact(*_args, **kwargs):
@@ -4645,7 +4798,11 @@ async def test_automations_scheduled_cycle_reclaim_keeps_all_account_failover_in
     )
     now = utcnow().replace(second=0, microsecond=0)
     scheduled_for = now - timedelta(hours=3)
-    claimed_started_at = now - timedelta(hours=2)
+    claimed_started_at = run_stale_started_before(
+        now_utc=now,
+        claim_budget_seconds=effective_compact_request_budget_seconds(),
+        fallback_budget_seconds=effective_compact_request_budget_seconds(),
+    ) - timedelta(seconds=1)
     called_chatgpt_account_ids: list[str | None] = []
 
     async def _fake_compact(*_args, **kwargs):
@@ -4721,7 +4878,11 @@ async def test_automations_scheduler_finds_old_cycle_with_only_stale_running_row
     now = utcnow().replace(second=0, microsecond=0)
     due_slot = now - timedelta(days=1)
     scheduled_for = due_slot
-    claimed_started_at = now - timedelta(hours=2)
+    claimed_started_at = run_stale_started_before(
+        now_utc=now,
+        claim_budget_seconds=effective_compact_request_budget_seconds(),
+        fallback_budget_seconds=effective_compact_request_budget_seconds(),
+    ) - timedelta(seconds=1)
     called_chatgpt_account_ids: list[str | None] = []
 
     async def _fake_compact(*_args, **kwargs):
@@ -5818,3 +5979,422 @@ async def test_automations_run_details_normalize_legacy_manual_cycle_key(async_c
     assert payload["totalAccounts"] == 2
     assert payload["completedAccounts"] == 1
     assert payload["pendingAccounts"] == 1
+
+
+async def _set_dashboard_compact_budget(seconds: float | None) -> None:
+    async with SessionLocal() as session:
+        await SettingsRepository(session).get_or_create()
+        await session.execute(update(DashboardSettings).values(compact_request_budget_seconds=seconds))
+        await session.commit()
+    await get_settings_cache().invalidate()
+
+
+async def _create_claimed_scheduled_run(
+    *,
+    account: Account,
+    due_slot: datetime,
+    claim_budget_seconds: float,
+) -> tuple[str, str]:
+    """A daily job whose slot at ``due_slot`` holds one in-flight claim pinned to ``claim_budget_seconds``."""
+    async with SessionLocal() as session:
+        automations_repository = AutomationsRepository(session)
+        job = await automations_repository.create_job(
+            name="Pinned claim budget",
+            enabled=True,
+            include_paused_accounts=False,
+            schedule_type="daily",
+            schedule_time=due_slot.strftime("%H:%M"),
+            schedule_timezone="UTC",
+            schedule_days=["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            schedule_threshold_minutes=0,
+            model="gpt-5.3-codex",
+            reasoning_effort=None,
+            prompt="ping",
+            account_ids=[account.id],
+        )
+        await _set_job_updated_at(job.id, due_slot)
+        cycle_key = _scheduled_cycle_key(job.id, due_slot)
+        await automations_repository.create_run_cycle(
+            cycle_key=cycle_key,
+            job_id=job.id,
+            trigger="scheduled",
+            cycle_expected_accounts=1,
+            cycle_window_end=due_slot,
+            accounts=[(account.id, due_slot)],
+        )
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=claim_budget_seconds)):
+            run = await automations_repository.claim_run(
+                job_id=job.id,
+                trigger="scheduled",
+                slot_key=_scheduled_slot_key(job.id, account_id=account.id, due_slot=due_slot),
+                cycle_key=cycle_key,
+                cycle_expected_accounts=1,
+                cycle_window_end=due_slot,
+                scheduled_for=due_slot,
+                started_at=due_slot + timedelta(seconds=1),
+                account_id=account.id,
+            )
+        assert run is not None
+        assert run.claim_budget_seconds == claim_budget_seconds
+        return job.id, run.id
+
+
+@pytest.mark.asyncio
+async def test_automations_claims_store_compact_budget_in_effect(db_setup):
+    del db_setup
+    account = (await _create_accounts("auto-claim-budget"))[0]
+    now = utcnow().replace(microsecond=0)
+
+    async with SessionLocal() as session:
+        automations_repository = AutomationsRepository(session)
+        job = await automations_repository.create_job(
+            name="Claim budget snapshot",
+            enabled=False,
+            include_paused_accounts=False,
+            schedule_type="daily",
+            schedule_time="05:00",
+            schedule_timezone="UTC",
+            schedule_days=["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            schedule_threshold_minutes=0,
+            model="gpt-5.3-codex",
+            reasoning_effort=None,
+            prompt="ping",
+            account_ids=[account.id],
+        )
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=45.0)):
+            run = await automations_repository.claim_run(
+                job_id=job.id,
+                trigger="scheduled",
+                slot_key=f"scheduled:{job.id}:claim-budget",
+                cycle_key=f"scheduled:{job.id}:claim-budget",
+                cycle_expected_accounts=1,
+                cycle_window_end=now,
+                scheduled_for=now,
+                started_at=now,
+                account_id=account.id,
+            )
+        assert run is not None
+        assert run.claim_budget_seconds == 45.0
+        stored_run = await automations_repository.get_run(run.id)
+        assert stored_run is not None
+        assert stored_run.claim_budget_seconds == 45.0
+
+        # A stale reclaim re-pins the row to the budget in effect at that moment.
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=90.0)):
+            reclaimed_run = await automations_repository.claim_scheduled_cycle_run_execution(
+                run_id=run.id,
+                observed_started_at=run.started_at,
+                claimed_started_at=now + timedelta(seconds=1),
+                stale_started_before=now + timedelta(seconds=1),
+            )
+        assert reclaimed_run is not None
+        assert reclaimed_run.claim_budget_seconds == 90.0
+        assert reclaimed_run.started_at == now + timedelta(seconds=1)
+
+        # A manual cycle created through run-now stores the budget on its runs too.
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=75.0)):
+            _cycle, manual_runs = await automations_repository.create_run_cycle_with_runs(
+                cycle_key=f"manual:{job.id}:claim-budget",
+                job_id=job.id,
+                trigger="manual",
+                cycle_expected_accounts=1,
+                cycle_window_end=now,
+                accounts=[(account.id, now)],
+                runs=[(_manual_slot_key(job.id, "claim-budget", account.id), now, account.id)],
+                started_at=now,
+            )
+        assert [manual_run.claim_budget_seconds for manual_run in manual_runs] == [75.0]
+
+
+@pytest.mark.asyncio
+async def test_automations_scheduler_reclaim_honours_budget_pinned_at_claim_when_dashboard_lowers_it(
+    db_setup, monkeypatch
+):
+    del db_setup
+    account = (await _create_accounts("auto-pinned-budget"))[0]
+    due_slot = datetime(2026, 9, 9, 1, 0, 0)
+    compact_calls: list[str | None] = []
+
+    async def _fake_compact(*_args, **kwargs):
+        compact_calls.append(kwargs.get("account_id"))
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
+    job_id, run_id = await _create_claimed_scheduled_run(account=account, due_slot=due_slot, claim_budget_seconds=600.0)
+
+    # The dashboard lowers the budget to 60 s while the run is 200 s into its
+    # 600 s window: the current 90 s window would reclaim it, the pinned one must not.
+    await _set_dashboard_compact_budget(60.0)
+    try:
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=200)) == 0
+        async with SessionLocal() as session:
+            untouched_run = await AutomationsRepository(session).get_run(run_id)
+        assert untouched_run is not None
+        assert untouched_run.status == "running"
+        assert untouched_run.started_at == due_slot + timedelta(seconds=1)
+        assert untouched_run.claim_budget_seconds == 600.0
+        assert compact_calls == []
+
+        # Past the pinned window (600 s + 30 s grace) the claim is reclaimable again.
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=700)) == 1
+        async with SessionLocal() as session:
+            runs = await AutomationsRepository(session).list_runs(job_id, limit=10)
+        assert [run.id for run in runs] == [run_id]
+        assert runs[0].status == "success"
+        assert runs[0].claim_budget_seconds == 60.0
+        assert compact_calls == [account.chatgpt_account_id]
+    finally:
+        await _set_dashboard_compact_budget(None)
+
+
+@pytest.mark.asyncio
+async def test_automations_scheduler_keeps_pinned_owner_window_across_raise_and_lower_of_budget(db_setup, monkeypatch):
+    """60 -> 600 -> 60: a pin-aware owner runs under its own 60 s pin, so the window never drops below it."""
+    del db_setup
+    account = (await _create_accounts("auto-raise-lower-budget"))[0]
+    due_slot = datetime(2026, 9, 9, 1, 0, 0)
+    compact_calls: list[str | None] = []
+    compact_timeouts: list[float] = []
+    monkeypatch.setattr("app.modules.automations.service.time", SimpleNamespace(monotonic=lambda: 0.0))
+
+    async def _fake_compact(*_args, **kwargs):
+        compact_calls.append(kwargs.get("account_id"))
+        return SimpleNamespace()
+
+    real_wait_for = asyncio.wait_for
+
+    async def _recording_wait_for(awaitable, timeout):
+        compact_timeouts.append(timeout)
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
+    monkeypatch.setattr("app.modules.automations.service.asyncio.wait_for", _recording_wait_for)
+    job_id, run_id = await _create_claimed_scheduled_run(account=account, due_slot=due_slot, claim_budget_seconds=60.0)
+
+    try:
+        await _set_dashboard_compact_budget(600.0)
+        await _set_dashboard_compact_budget(60.0)
+        # Held 80 s: inside the owner's pinned 60 s + 30 s grace, so a second replica must not reclaim it.
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=81)) == 0
+        assert compact_calls == []
+        async with SessionLocal() as session:
+            untouched_run = await AutomationsRepository(session).get_run(run_id)
+        assert untouched_run is not None
+        assert untouched_run.started_at == due_slot + timedelta(seconds=1)
+        assert untouched_run.claim_budget_seconds == 60.0
+
+        # Past the owner's pinned window the slot is reclaimed once, under the budget now in effect.
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=100)) == 1
+        assert compact_calls == [account.chatgpt_account_id]
+        assert compact_timeouts == [60.0]
+        async with SessionLocal() as session:
+            runs = await AutomationsRepository(session).list_runs(job_id, limit=10)
+        assert [run.id for run in runs] == [run_id]
+        assert runs[0].status == "success"
+        assert runs[0].claim_budget_seconds == 60.0
+    finally:
+        await _set_dashboard_compact_budget(None)
+
+
+@pytest.mark.asyncio
+async def test_automations_scheduler_unrefreshed_pin_is_outside_the_pin_aware_guarantee(db_setup, monkeypatch):
+    """Documented limit: a pre-pin writer's 600 s attempt on a 60 s pin is protected only while 600 s is current."""
+    del db_setup
+    account = (await _create_accounts("auto-unrefreshed-pin"))[0]
+    due_slot = datetime(2026, 9, 9, 1, 0, 0)
+    compact_calls: list[str | None] = []
+
+    async def _fake_compact(*_args, **kwargs):
+        compact_calls.append(kwargs.get("account_id"))
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
+    await _create_claimed_scheduled_run(account=account, due_slot=due_slot, claim_budget_seconds=60.0)
+
+    try:
+        await _set_dashboard_compact_budget(600.0)
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=200)) == 0
+        assert compact_calls == []
+
+        # Once the budget is lowered again a snapshot cannot tell a pre-pin writer is still running.
+        await _set_dashboard_compact_budget(60.0)
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=200)) == 1
+        assert compact_calls == [account.chatgpt_account_id]
+    finally:
+        await _set_dashboard_compact_budget(None)
+
+
+@pytest.mark.asyncio
+async def test_automations_scheduler_reclaim_uses_current_budget_for_legacy_row_without_pinned_budget(
+    db_setup, monkeypatch
+):
+    del db_setup
+    account = (await _create_accounts("auto-legacy-budget"))[0]
+    due_slot = datetime(2026, 9, 9, 1, 0, 0)
+    compact_calls: list[str | None] = []
+
+    async def _fake_compact(*_args, **kwargs):
+        compact_calls.append(kwargs.get("account_id"))
+        return SimpleNamespace()
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
+    job_id, run_id = await _create_claimed_scheduled_run(account=account, due_slot=due_slot, claim_budget_seconds=600.0)
+    async with SessionLocal() as session:
+        await session.execute(update(AutomationRun).where(AutomationRun.id == run_id).values(claim_budget_seconds=None))
+        await session.commit()
+
+    try:
+        # With the current budget at 600 s the 200 s old legacy claim is still in flight.
+        await _set_dashboard_compact_budget(600.0)
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=200)) == 0
+        assert compact_calls == []
+
+        # Lowering the current budget to 60 s makes the same legacy claim stale.
+        await _set_dashboard_compact_budget(60.0)
+        assert await _run_due_jobs(now_utc=due_slot + timedelta(seconds=200)) == 1
+        async with SessionLocal() as session:
+            runs = await AutomationsRepository(session).list_runs(job_id, limit=10)
+        assert [run.id for run in runs] == [run_id]
+        assert runs[0].status == "success"
+        assert runs[0].claim_budget_seconds == 60.0
+        assert compact_calls == [account.chatgpt_account_id]
+    finally:
+        await _set_dashboard_compact_budget(None)
+
+
+@pytest.mark.asyncio
+async def test_list_due_manual_runs_honours_budget_pinned_at_claim(db_setup):
+    del db_setup
+    account = (await _create_accounts("auto-manual-pinned-budget"))[0]
+    scheduled_for = datetime(2026, 9, 9, 1, 0, 0)
+
+    async with SessionLocal() as session:
+        automations_repository = AutomationsRepository(session)
+        job = await automations_repository.create_job(
+            name="Manual pinned budget",
+            enabled=False,
+            include_paused_accounts=False,
+            schedule_type="daily",
+            schedule_time="05:00",
+            schedule_timezone="UTC",
+            schedule_days=["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            schedule_threshold_minutes=0,
+            model="gpt-5.3-codex",
+            reasoning_effort=None,
+            prompt="ping",
+            account_ids=[account.id],
+        )
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=600.0)):
+            run = await automations_repository.claim_run(
+                job_id=job.id,
+                trigger="manual",
+                slot_key=_manual_slot_key(job.id, "pinned", account.id),
+                cycle_key=f"manual:{job.id}:pinned",
+                cycle_expected_accounts=1,
+                cycle_window_end=scheduled_for,
+                scheduled_for=scheduled_for,
+                started_at=scheduled_for + timedelta(seconds=1),
+                account_id=account.id,
+            )
+        assert run is not None
+
+        lowered_budget = DashboardSettings(compact_request_budget_seconds=60.0)
+        with dashboard_overrides_bound(lowered_budget):
+            still_in_flight = await automations_repository.list_due_manual_runs(
+                now_utc=scheduled_for + timedelta(seconds=200)
+            )
+            past_pinned_window = await automations_repository.list_due_manual_runs(
+                now_utc=scheduled_for + timedelta(seconds=700)
+            )
+        assert still_in_flight == []
+        assert [due_run.id for due_run in past_pinned_window] == [run.id]
+
+        # A legacy row without a pinned budget is judged by the current budget.
+        await session.execute(update(AutomationRun).where(AutomationRun.id == run.id).values(claim_budget_seconds=None))
+        await session.commit()
+        with dashboard_overrides_bound(lowered_budget):
+            legacy_due = await automations_repository.list_due_manual_runs(
+                now_utc=scheduled_for + timedelta(seconds=200)
+            )
+        assert [due_run.id for due_run in legacy_due] == [run.id]
+
+        # A pin below the current budget (left behind by a pre-pin writer that
+        # advanced ``started_at`` during a rolling deploy) does not shorten the
+        # window: the raised current budget covers the live attempt.
+        await session.execute(update(AutomationRun).where(AutomationRun.id == run.id).values(claim_budget_seconds=60.0))
+        await session.commit()
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=600.0)):
+            stale_pin_in_flight = await automations_repository.list_due_manual_runs(
+                now_utc=scheduled_for + timedelta(seconds=200)
+            )
+            stale_pin_past_window = await automations_repository.list_due_manual_runs(
+                now_utc=scheduled_for + timedelta(seconds=700)
+            )
+        assert stale_pin_in_flight == []
+        assert [due_run.id for due_run in stale_pin_past_window] == [run.id]
+
+
+@pytest.mark.asyncio
+async def test_list_due_manual_runs_limit_counts_only_eligible_rows(db_setup):
+    """An in-flight claim ordered ahead of a due placeholder must not consume the
+    batch slot owed to the placeholder (the SQL bound is looser than the per-row
+    pinned window, so candidates are paged until ``limit`` eligible rows are found)."""
+    del db_setup
+    account = (await _create_accounts("auto-manual-limit-eligible"))[0]
+    scheduled_for = datetime(2026, 9, 9, 2, 0, 0)
+
+    async with SessionLocal() as session:
+        automations_repository = AutomationsRepository(session)
+        job = await automations_repository.create_job(
+            name="Manual limit eligible",
+            enabled=False,
+            include_paused_accounts=False,
+            schedule_type="daily",
+            schedule_time="05:00",
+            schedule_timezone="UTC",
+            schedule_days=["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            schedule_threshold_minutes=0,
+            model="gpt-5.3-codex",
+            reasoning_effort=None,
+            prompt="ping",
+            account_ids=[account.id],
+        )
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=600.0)):
+            in_flight = await automations_repository.claim_run(
+                job_id=job.id,
+                trigger="manual",
+                slot_key=_manual_slot_key(job.id, "in-flight", account.id),
+                cycle_key=f"manual:{job.id}:in-flight",
+                cycle_expected_accounts=1,
+                cycle_window_end=scheduled_for,
+                scheduled_for=scheduled_for,
+                started_at=scheduled_for + timedelta(seconds=1),
+                account_id=account.id,
+            )
+            # Sorted after the in-flight claim (later scheduled_for) but still due.
+            placeholder = await automations_repository.claim_run(
+                job_id=job.id,
+                trigger="manual",
+                slot_key=_manual_slot_key(job.id, "placeholder", account.id),
+                cycle_key=f"manual:{job.id}:placeholder",
+                cycle_expected_accounts=1,
+                cycle_window_end=scheduled_for + timedelta(seconds=10),
+                scheduled_for=scheduled_for + timedelta(seconds=10),
+                started_at=scheduled_for + timedelta(seconds=10),
+                account_id=account.id,
+            )
+        assert in_flight is not None
+        assert placeholder is not None
+
+        # A lower current budget keeps the SQL bound looser than the pinned
+        # in-flight window, regardless of the configured production default.
+        with dashboard_overrides_bound(DashboardSettings(compact_request_budget_seconds=60.0)):
+            due = await automations_repository.list_due_manual_runs(
+                now_utc=scheduled_for + timedelta(seconds=200), limit=1
+            )
+            assert [due_run.id for due_run in due] == [placeholder.id]
+
+            past_window = await automations_repository.list_due_manual_runs(
+                now_utc=scheduled_for + timedelta(seconds=700), limit=1
+            )
+        assert [due_run.id for due_run in past_window] == [in_flight.id]

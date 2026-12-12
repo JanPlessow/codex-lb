@@ -28,7 +28,7 @@ from app.core.upstream_proxy import (
     UpstreamProxyRouteError,
 )
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME, SSE_KEEPALIVE_FRAME
-from app.db.models import Account, AccountStatus, RequestLog, StickySession, StickySessionKind
+from app.db.models import Account, AccountStatus, RequestLog, StickySession, StickySessionKind, UsageHistory
 from app.db.session import SessionLocal
 from app.dependencies import ProxyContext, get_proxy_service_for_app
 from app.modules.accounts.repository import AccountsRepository
@@ -41,11 +41,10 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture(autouse=True)
 async def _force_usage_weighted_routing(async_client) -> None:
-    current = await async_client.get("/api/settings")
-    assert current.status_code == 200
-    payload = current.json()
-    payload["routingStrategy"] = "usage_weighted"
-    response = await async_client.put("/api/settings", json=payload)
+    # Minimal patch on purpose: echoing the GET body back would store every
+    # inheritable effective value (account caps, timeouts) as an explicit
+    # dashboard value and override the Settings these tests monkeypatch.
+    response = await async_client.put("/api/settings", json={"routingStrategy": "usage_weighted"})
     assert response.status_code == 200
 
 
@@ -758,6 +757,457 @@ async def test_codex_control_json_endpoints_forward_upstream(
     assert calls[0]["timeout_seconds"] > 0
 
 
+_NATIVE_HISTORY_NOTES_ROUTES = (
+    "alpha/history/v2/list_windows",
+    "alpha/history/v2/list_items",
+    "alpha/history/v2/read_item",
+    "alpha/history/v2/search_contents",
+    "alpha/notes/v2/thread_hint",
+    "alpha/notes/v2/list_files_by_prefix",
+    "alpha/notes/v2/read_file",
+    "alpha/notes/v2/search_contents",
+    "alpha/notes/v2/append_to_file",
+    "alpha/notes/v2/write_file",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upstream_path", _NATIVE_HISTORY_NOTES_ROUTES)
+async def test_native_history_notes_routes_preserve_body_and_native_headers(
+    async_client,
+    monkeypatch,
+    upstream_path: str,
+) -> None:
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-body")
+    await _import_account(async_client, "acc_history_notes", "history-notes@example.com")
+    calls: list[dict[str, object]] = []
+
+    async def fake_codex_control_request(
+        path: str,
+        *,
+        payload: bytes | None,
+        headers,
+        account_id: str,
+        **_kwargs,
+    ) -> core_proxy.CodexControlResponse:
+        calls.append(
+            {
+                "path": path,
+                "payload": payload,
+                "encrypted_arguments": headers.get("x-openai-encrypted-tool-arguments"),
+                "truncation_policy": headers.get("x-openai-tool-output-truncation-policy"),
+                "session_id": headers.get("session_id"),
+                "account_id": account_id,
+            }
+        )
+        return core_proxy.CodexControlResponse(status_code=200, body=b'{"ok":true}', headers={})
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", fake_codex_control_request)
+    body = json.dumps(
+        {
+            "context": {"session_id": "native-history-notes-session", "current_agent_name": "/root"},
+            "query": {"ciphertext": "opaque-encrypted-arguments"},
+        },
+        separators=(",", ":"),
+    ).encode()
+
+    response = await async_client.post(
+        f"/backend-api/codex/{upstream_path}",
+        content=body,
+        headers={
+            **auth_headers,
+            "content-type": "application/json",
+            "x-openai-encrypted-tool-arguments": "true",
+            "x-openai-tool-output-truncation-policy": '{"type":"bytes","limit":4000}',
+        },
+    )
+
+    assert response.status_code == 200
+    assert calls == [
+        {
+            "path": upstream_path,
+            "payload": body,
+            "encrypted_arguments": "true",
+            "truncation_policy": '{"type":"bytes","limit":4000}',
+            "session_id": None,
+            "account_id": "acc_history_notes",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mounted_native_history_uses_matched_operation_and_pins_owner(async_client, app_instance, monkeypatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.modules.proxy.affinity import _history_session_selection_key
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-mounted")
+    account_id = await _import_account(async_client, "acc_mounted_history", "mounted-history@example.com")
+    session_id = "mounted-history-session"
+    forwarded: list[str] = []
+
+    async def record_upstream(path: str, **_kwargs) -> core_proxy.CodexControlResponse:
+        forwarded.append(path)
+        return core_proxy.CodexControlResponse(status_code=200, body=b"{}", headers={})
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", record_upstream)
+    parent = FastAPI()
+    parent.mount("/lb", app_instance)
+    async with AsyncClient(transport=ASGITransport(app=parent), base_url="http://testserver") as mounted:
+        response = await mounted.post(
+            "/lb/backend-api/codex/alpha/history/v2/list_windows",
+            headers=auth_headers,
+            json={"context": {"session_id": session_id}},
+        )
+
+    assert response.status_code == 200, response.text
+    assert forwarded == ["alpha/history/v2/list_windows"]
+    async with SessionLocal() as session:
+        owner = await StickySessionsRepository(session).get_account_id(
+            _history_session_selection_key(session_id), kind=StickySessionKind.CODEX_SESSION
+        )
+    assert owner == account_id
+
+
+@pytest.mark.asyncio
+async def test_native_history_notes_body_session_reuses_codex_session_owner_and_never_fails_over(
+    async_client,
+    monkeypatch,
+) -> None:
+    from app.modules.proxy.affinity import _history_session_selection_key
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-owner")
+    owner_id = await _import_account(async_client, "acc_history_notes_owner", "history-notes-owner@example.com")
+    await _import_account(async_client, "acc_history_notes_other", "history-notes-other@example.com")
+    session_id = "history-notes-owner-session"
+    async with SessionLocal() as session:
+        await StickySessionsRepository(session).upsert(
+            _history_session_selection_key(session_id),
+            owner_id,
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+
+    upstream_accounts: list[str] = []
+
+    async def fail_on_owner_then_record(
+        _path: str,
+        *,
+        account_id: str,
+        **_kwargs,
+    ) -> core_proxy.CodexControlResponse:
+        upstream_accounts.append(account_id)
+        raise ProxyResponseError(502, {"error": {"code": "upstream_unavailable", "message": "owner failed"}})
+
+    async def unexpected_failover(*_args, **_kwargs):
+        pytest.fail("native history and notes must not select another account after upstream failure")
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", fail_on_owner_then_record)
+    monkeypatch.setattr(proxy_module.ProxyService, "_retry_previsible_unary_call_failover", unexpected_failover)
+
+    response = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/write_file",
+        headers=auth_headers,
+        json={"context": {"session_id": session_id, "current_agent_name": "/root"}, "path": "memory.md"},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "upstream_unavailable"
+    assert upstream_accounts == ["acc_history_notes_owner"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_native_history_calls_dispatch_only_to_claimed_owner(async_client, monkeypatch) -> None:
+    from app.modules.proxy.affinity import _history_session_selection_key
+    from app.modules.proxy.load_balancer import LoadBalancer
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-race")
+    upstream_a = "acc_history_race_a"
+    upstream_b = "acc_history_race_b"
+    account_a = await _import_account(async_client, upstream_a, "history-race-a@example.com")
+    account_b = await _import_account(async_client, upstream_b, "history-race-b@example.com")
+    session_id = "native-history-first-call-race"
+    both_selected = asyncio.Event()
+    winner_dispatched = asyncio.Event()
+    candidates: list[str] = []
+    upstream_accounts: list[str] = []
+    select = LoadBalancer._select_with_stickiness
+
+    async def select_distinct_candidate(self, **kwargs):
+        candidate = (account_a, account_b)[len(candidates)]
+        candidates.append(candidate)
+        kwargs["states"] = [state for state in kwargs["states"] if state.account_id == candidate]
+        outcome = await select(self, **kwargs)
+        assert outcome.selection.account is not None and outcome.selection.account.account_id == candidate
+        if candidate == account_a:
+            await both_selected.wait()
+        else:
+            both_selected.set()
+            await winner_dispatched.wait()
+        return outcome
+
+    async def record_upstream(_path: str, *, account_id: str, **_kwargs) -> core_proxy.CodexControlResponse:
+        upstream_accounts.append(account_id)
+        if account_id == upstream_a:
+            winner_dispatched.set()
+        return core_proxy.CodexControlResponse(status_code=200, body=b"{}", headers={})
+
+    monkeypatch.setattr(LoadBalancer, "_select_with_stickiness", select_distinct_candidate)
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", record_upstream)
+
+    async def post():
+        return await async_client.post(
+            "/backend-api/codex/alpha/history/v2/list_windows",
+            headers=auth_headers,
+            json={"context": {"session_id": session_id}},
+        )
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(post())
+        second = tasks.create_task(post())
+
+    assert upstream_accounts == [upstream_a, upstream_a]
+    assert first.result().status_code == second.result().status_code == 200
+    async with SessionLocal() as session:
+        owner = await StickySessionsRepository(session).get_account_id(
+            _history_session_selection_key(session_id), kind=StickySessionKind.CODEX_SESSION
+        )
+    assert owner == account_a
+    assert (await post()).status_code == 200
+    assert upstream_accounts == [upstream_a, upstream_a, upstream_a]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("older_replica_tombstone", [False, True])
+async def test_native_history_notes_seed_from_process_session_owner_and_fail_closed_when_it_is_unavailable(
+    async_client,
+    monkeypatch,
+    older_replica_tombstone: bool,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from app.modules.proxy.affinity import _codex_session_selection_key, _history_session_selection_key
+    from app.modules.proxy.sticky_repository import StickySessionsRepository
+
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-seed")
+    account_a_id = await _import_account(async_client, "acc_history_session_a", "history-session-a@example.com")
+    account_b_id = await _import_account(async_client, "acc_history_session_b", "history-session-b@example.com")
+    account_ids_by_upstream = {"acc_history_session_a": account_a_id, "acc_history_session_b": account_b_id}
+    session_id = "c4f1-native-process-session"
+    notes_accounts: list[str] = []
+    response_calls: list[tuple[str, str | None]] = []
+
+    async def fake_codex_control_request(
+        _path: str,
+        *,
+        account_id: str,
+        **_kwargs,
+    ) -> core_proxy.CodexControlResponse:
+        notes_accounts.append(account_id)
+        return core_proxy.CodexControlResponse(status_code=200, body=b'{"text":""}', headers={})
+
+    async def fake_stream(payload, headers, access_token, account_id, **_kwargs):
+        response_calls.append((account_id, headers.get("thread-id")))
+        yield 'data: {"type":"response.completed","response":{"id":"resp_history_session"}}\n\n'
+
+    async def unexpected_failover(*_args, **_kwargs):
+        pytest.fail("native history and notes must not select another account after upstream failure")
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", fake_codex_control_request)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_retry_previsible_unary_call_failover", unexpected_failover)
+
+    async def bounded_post(*args, **kwargs):
+        return await asyncio.wait_for(async_client.post(*args, **kwargs), timeout=10)
+
+    async def history_owner() -> str | None:
+        async with SessionLocal() as session:
+            return await StickySessionsRepository(session).get_account_id(
+                _history_session_selection_key(session_id),
+                kind=StickySessionKind.CODEX_SESSION,
+            )
+
+    response_payload = {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    header_marker = '{"turn_id":"t-1","history_ingest_requested":true}'
+
+    # An ordinary Responses turn establishes the soft process-session owner.
+    root_response = await bounded_post(
+        "/backend-api/codex/responses",
+        json=response_payload,
+        headers={"session_id": session_id, "thread-id": "history-root-thread"},
+    )
+    assert root_response.status_code == 200
+    assert len(response_calls) == 1
+    owner_upstream_id = response_calls[0][0]
+    owner_id = account_ids_by_upstream[owner_upstream_id]
+    other_upstream_id = next(upstream for upstream in account_ids_by_upstream if upstream != owner_upstream_id)
+    async with SessionLocal() as session:
+        soft_owner = await StickySessionsRepository(session).get_account_id(
+            _codex_session_selection_key(session_id),
+            kind=StickySessionKind.CODEX_SESSION,
+        )
+    assert soft_owner == owner_id
+    assert await history_owner() is None
+
+    # The first native notes call for that session lands on the same account
+    # and persists its own hard history row.
+    notes_response = await bounded_post(
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        headers=auth_headers,
+        json={"context": {"session_id": session_id, "current_agent_name": "/root"}},
+    )
+    assert notes_response.status_code == 200
+    assert notes_accounts == [owner_upstream_id]
+    assert await history_owner() == owner_id
+
+    # A history-marked Responses turn keeps ordinary soft affinity: it is
+    # routed exactly like an unmarked turn and does not touch the history row.
+    marked_response = await bounded_post(
+        "/backend-api/codex/responses",
+        json=response_payload,
+        headers={
+            "session_id": session_id,
+            "thread-id": "history-marked-thread",
+            "x-codex-turn-metadata": header_marker,
+        },
+    )
+    assert marked_response.status_code == 200
+    assert response_calls[-1] == (owner_upstream_id, "history-marked-thread")
+    assert await history_owner() == owner_id
+
+    pause_response = await bounded_post(f"/api/accounts/{owner_id}/pause")
+    assert pause_response.status_code == 200
+
+    # Soft Responses affinity still rotates off the paused owner, even with
+    # the history-ingest marker: the marker changes no ownership class.
+    rotated_response = await bounded_post(
+        "/backend-api/codex/responses",
+        json=response_payload,
+        headers={
+            "session_id": session_id,
+            "thread-id": "history-rotated-thread",
+            "x-codex-turn-metadata": header_marker,
+        },
+    )
+    assert rotated_response.status_code == 200, rotated_response.text
+    assert '"type":"response.completed"' in rotated_response.text, rotated_response.text
+    assert response_calls[-1] == (other_upstream_id, "history-rotated-thread")
+
+    # Advance the cleanup clock past its six-hour cutoff without sleeping.
+    async with SessionLocal() as session:
+        repo = StickySessionsRepository(session)
+        await repo.upsert("retirable-history-test-control", owner_id, kind=StickySessionKind.CODEX_SESSION)
+        now = datetime.now(timezone.utc) + timedelta(hours=7)
+        await repo.purge_stale_hard_codex_session_mappings(now - timedelta(hours=6), now=now)
+        control = await repo.get_entry("retirable-history-test-control", kind=StickySessionKind.CODEX_SESSION)
+        assert control is not None and control.continuity_abandoned_at is not None
+
+        if older_replica_tombstone:
+            from sqlalchemy import update
+
+            await session.execute(
+                update(StickySession)
+                .where(
+                    StickySession.key == _history_session_selection_key(session_id),
+                    StickySession.kind == StickySessionKind.CODEX_SESSION,
+                )
+                .values(continuity_abandoned_at=control.continuity_abandoned_at)
+            )
+            await session.commit()
+
+    # Native notes are account-local: a paused hard owner is refused without
+    # changing the owner or selecting another account. Keep the normal request
+    # budget so an artificial deadline cannot mask the selector's refusal.
+    paused_notes = await bounded_post(
+        "/backend-api/codex/alpha/notes/v2/write_file",
+        headers=auth_headers,
+        json={"context": {"session_id": session_id, "current_agent_name": "/root"}, "path": "memory.md"},
+    )
+    assert paused_notes.status_code == 503, paused_notes.text
+    assert paused_notes.json()["error"]["code"] == "hard_affinity_saturated"
+    assert notes_accounts == [owner_upstream_id]
+    if older_replica_tombstone:
+        async with SessionLocal() as session:
+            tombstone = await StickySessionsRepository(session).get_entry(
+                _history_session_selection_key(session_id), kind=StickySessionKind.CODEX_SESSION
+            )
+        assert tombstone is not None and tombstone.continuity_abandoned_at is not None
+        assert tombstone.account_id == owner_id
+    else:
+        assert await history_owner() == owner_id
+
+
+@pytest.mark.asyncio
+async def test_native_history_notes_without_body_session_forward_once_without_affinity(
+    async_client, monkeypatch
+) -> None:
+    auth_headers, _ = await _create_realtime_api_key(async_client, "history-notes-unpinned")
+    await _import_account(async_client, "acc_history_notes_unpinned", "history-notes-unpinned@example.com")
+    calls: list[tuple[str, bytes | None, str | None]] = []
+
+    async def fake_codex_control_request(
+        path: str,
+        *,
+        payload: bytes | None,
+        headers,
+        **_kwargs,
+    ) -> core_proxy.CodexControlResponse:
+        calls.append((path, payload, headers.get("session_id")))
+        return core_proxy.CodexControlResponse(status_code=200, body=b'{"text":""}', headers={})
+
+    async def unexpected_failover(*_args, **_kwargs):
+        pytest.fail("native history and notes must not fail over even without a body session")
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", fake_codex_control_request)
+    monkeypatch.setattr(proxy_module.ProxyService, "_retry_previsible_unary_call_failover", unexpected_failover)
+    body = json.dumps({"context": {"current_agent_name": "/root"}}, separators=(",", ":")).encode()
+
+    # The upstream protocol owns payload validation: a JSON object without a
+    # usable identity is forwarded unchanged rather than rejected here.
+    missing_session = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        content=body,
+        headers={**auth_headers, "content-type": "application/json"},
+    )
+    malformed = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        content=b"{",
+        headers={**auth_headers, "content-type": "application/json"},
+    )
+    unknown_route = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/delete_file",
+        headers=auth_headers,
+        json={"context": {"session_id": "known-session", "current_agent_name": "/root"}},
+    )
+
+    assert missing_session.status_code == 200
+    assert calls == [("alpha/notes/v2/thread_hint", body, None)]
+    assert malformed.status_code == 400
+    assert unknown_route.status_code == 405
+
+    surrogate_session_body = b'{"context":{"session_id":"\\ud800"}}'
+    large_int_body = b'{"unused":' + b"9" * 5000 + b',"context":{"current_agent_name":"/root"}}'
+    surrogate_response = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        content=surrogate_session_body,
+        headers={**auth_headers, "content-type": "application/json"},
+    )
+    large_int_response = await async_client.post(
+        "/backend-api/codex/alpha/notes/v2/thread_hint",
+        content=large_int_body,
+        headers={**auth_headers, "content-type": "application/json"},
+    )
+    assert surrogate_response.status_code == 200
+    assert large_int_response.status_code == 200
+    assert calls[1:] == [
+        ("alpha/notes/v2/thread_hint", surrogate_session_body, None),
+        ("alpha/notes/v2/thread_hint", large_int_body, None),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_codex_alpha_search_forwards_request_and_response(async_client, monkeypatch):
     await _import_account(async_client, "acc_codex_search", "codex-search@example.com")
@@ -856,6 +1306,28 @@ async def test_codex_alpha_search_preserves_normalized_control_error_contract(as
             "type": "rate_limit_error",
         }
     }
+
+
+@pytest.mark.asyncio
+async def test_codex_realtime_body_read_failure_returns_unavailable(async_client, monkeypatch):
+    auth_headers, _ = await _create_realtime_api_key(async_client, "realtime-body-read")
+    read_body = Request.body
+
+    async def fail_realtime_body(request: Request) -> bytes:
+        if request.url.path == "/backend-api/codex/realtime/calls":
+            raise OSError("request body unavailable")
+        return await read_body(request)
+
+    monkeypatch.setattr(Request, "body", fail_realtime_body)
+    response = await async_client.post(
+        "/backend-api/codex/realtime/calls",
+        headers={"content-type": "application/sdp", **auth_headers},
+        content=b"v=offer",
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "realtime_call_unavailable"
+    assert "request body unavailable" not in response.text
 
 
 @pytest.mark.asyncio
@@ -1318,10 +1790,10 @@ async def test_codex_realtime_call_failure_logs_redact_account_identifiers(
         fake_fresh_with_failover,
     )
     if failure_branch == "before-upstream":
-        remaining = iter((1.0, 0.0))
+        remaining = iter((0.0,))
         monkeypatch.setattr(proxy_module, "_remaining_budget_seconds", lambda _deadline: next(remaining))
     elif failure_branch == "before-forced-refresh":
-        remaining = iter((1.0, 1.0, 0.0))
+        remaining = iter((1.0, 0.0))
         monkeypatch.setattr(proxy_module, "_remaining_budget_seconds", lambda _deadline: next(remaining))
     else:
         monkeypatch.setattr(proxy_module, "_remaining_budget_seconds", lambda _deadline: 1.0)
@@ -1387,9 +1859,16 @@ async def test_codex_realtime_call_shared_freshness_budget_log_redacts_account_i
     async def unexpected_codex_control_request(*_args, **_kwargs):
         raise AssertionError("freshness budget exhaustion must prevent the upstream call")
 
+    # Selection is bounded by the scheduler-owned anyio budget, not a second
+    # wait_for, so it samples the remaining budget once; the next sample is
+    # the freshness stage, which must observe the exhausted shared deadline.
     remaining_budget = iter((1.0, 0.0))
     monkeypatch.setattr(proxy_module, "core_codex_control_request", unexpected_codex_control_request)
-    monkeypatch.setattr(proxy_module, "_remaining_budget_seconds", lambda _deadline: next(remaining_budget))
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_remaining_budget_seconds",
+        lambda _self, _deadline: next(remaining_budget),
+    )
 
     caplog.clear()
     with caplog.at_level(logging.WARNING):
@@ -2480,6 +2959,45 @@ async def test_codex_agent_identity_jwks_routes_forward_upstream(async_client, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("plan", ["free", "pro"])
+async def test_weekly_first_routes_with_plan_aware_primary_capacity(async_client, monkeypatch, plan):
+    account_id = await _import_account(async_client, "acc_weekly", "weekly@example.com")
+    async with SessionLocal() as session:
+        account = await session.get(Account, account_id)
+        assert account is not None
+        account.plan_type = plan
+        session.add_all(
+            [
+                UsageHistory(account_id=account_id, window="primary", window_minutes=300, used_percent=100),
+                UsageHistory(account_id=account_id, window="secondary", window_minutes=10080, used_percent=20),
+            ]
+        )
+        await session.commit()
+
+    settings = await async_client.put("/api/settings", json={"routingStrategy": "weekly_first"})
+    assert settings.status_code == 200
+    dispatched = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        dispatched.append(account_id)
+        yield _sse_event({"type": "response.completed", "response": {"id": "resp_weekly", "status": "completed"}})
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        "/backend-api/codex/responses", json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    )
+    if plan == "free":
+        assert response.status_code == 200
+        assert _extract_first_event(response.text.splitlines())["type"] == "response.completed"
+        assert dispatched == ["acc_weekly"]
+    else:
+        failure = _extract_first_event(response.text.splitlines())
+        assert failure["type"] == "response.failed"
+        assert failure["response"]["error"]["code"] == "no_accounts"
+        assert dispatched == []
+
+
+@pytest.mark.asyncio
 async def test_proxy_stream_records_cached_and_reasoning_tokens(async_client, monkeypatch):
     expected_account_id = await _import_account(async_client, "acc_usage", "usage@example.com")
 
@@ -2781,7 +3299,869 @@ async def test_stream_responses_starts_sse_keepalive_before_first_upstream_event
 
 
 @pytest.mark.asyncio
-async def test_backend_desktop_openai_shape_uses_codex_heartbeat_with_sdk_normalization(
+async def test_stream_responses_keepalive_interval_honours_dashboard_value_over_environment(async_client, monkeypatch):
+    """A dashboard ``sse_keepalive_interval_seconds`` (0.01 s) beats the 10 s environment value.
+
+    The dashboard value is stored through the settings API, read back through
+    the ``SettingsCache`` snapshot and bound the way ``DashboardOverridesMiddleware``
+    binds it for a request; the keepalive injector then sees it through the
+    settings facade. Outside the binding the environment value applies and no
+    keepalive shows up within the same window.
+    """
+    from app.core.config.dashboard_overrides import dashboard_overrides_bound, with_dashboard_overrides
+    from app.core.config.settings import get_settings as get_environment_settings
+    from app.core.config.settings_cache import get_settings_cache
+
+    response = await async_client.put("/api/settings", json={"sseKeepaliveIntervalSeconds": 0.01})
+    assert response.status_code == 200
+    snapshot = await get_settings_cache().get()
+    assert snapshot.sse_keepalive_interval_seconds == 0.01
+
+    # Real startup settings (10 s keepalive) minus the HTTP bridge, which this
+    # fake service does not model; the facade overlay is what is under test.
+    base_settings = get_environment_settings().model_copy(update={"http_responses_session_bridge_enabled": False})
+    assert base_settings.sse_keepalive_interval_seconds == 10.0
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: with_dashboard_overrides(base_settings))
+    monkeypatch.setattr(
+        proxy_api_module.proxy_service_module, "get_settings", lambda: with_dashboard_overrides(base_settings)
+    )
+
+    class _FakeService:
+        async def rate_limit_headers(self):
+            return {}
+
+        async def stream_responses(self, *args, **kwargs):
+            del args, kwargs
+            _signal_propagated_capacity_startup_ready()
+            await asyncio.sleep(0.3)
+            yield _sse_event({"type": "response.completed", "response": {"id": "resp_dashboard_keepalive"}})
+
+    def _request() -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/backend-api/codex/responses",
+                "headers": [],
+                "client": ("203.0.113.7", 54321),
+            }
+        )
+
+    payload = proxy_api_module.ResponsesRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    )
+    context = ProxyContext(service=cast(proxy_module.ProxyService, _FakeService()))
+
+    try:
+        with dashboard_overrides_bound(snapshot):
+            bound = await proxy_api_module._stream_responses(_request(), payload, context, api_key=None)
+            assert isinstance(bound, StreamingResponse)
+            first_chunk = await asyncio.wait_for(bound.body_iterator.__aiter__().__anext__(), timeout=0.2)
+        assert first_chunk == SSE_KEEPALIVE_FRAME
+
+        unbound = await proxy_api_module._stream_responses(_request(), payload, context, api_key=None)
+        assert isinstance(unbound, StreamingResponse)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(unbound.body_iterator.__aiter__().__anext__(), timeout=0.15)
+    finally:
+        # The database is reset per test, but the process-wide SettingsCache is
+        # not: clear the dashboard value and drop the cached row so a following
+        # test cannot observe the 0.01 s keepalive within the cache TTL.
+        await async_client.put("/api/settings", json={"sseKeepaliveIntervalSeconds": None})
+        await get_settings_cache().invalidate(propagate=False)
+
+
+@pytest.mark.asyncio
+async def test_source_responses_stream_starts_sse_keepalive_before_first_upstream_event(monkeypatch):
+    """Source-routed /v1/responses must keep SSE alive like account streams."""
+    from app.db.models import ModelSource
+    from app.modules.model_sources.forwarding import SourceResponsesStream, SourceUsageHolder
+
+    release_upstream = asyncio.Event()
+    keepalives: list[str] = []
+
+    async def delayed_body():
+        await release_upstream.wait()
+        # Split across chunk boundaries so reassembly is required.
+        event = _sse_event({"type": "response.completed", "response": {"id": "resp_source_delayed"}})
+        mid = max(1, len(event) // 2)
+        yield event[:mid].encode("utf-8")
+        yield event[mid:].encode("utf-8")
+
+    async def fake_stream_source_responses(_source, _payload, **_kwargs):
+        return SourceResponsesStream(
+            body=delayed_body(),
+            usage_holder=SourceUsageHolder(),
+            upstream_status_code=200,
+        )
+
+    async def allow_request_limits(*args, **kwargs):
+        del args, kwargs
+        return None
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0.01)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_api_module, "stream_source_responses", fake_stream_source_responses)
+    monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", allow_request_limits)
+    monkeypatch.setattr(
+        proxy_api_module,
+        "_record_stream_keepalive",
+        lambda surface: keepalives.append(surface),
+    )
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [],
+            "client": ("203.0.113.9", 54321),
+        }
+    )
+    payload = proxy_api_module.ResponsesRequest.model_validate(
+        {"model": "src-model", "instructions": "hi", "input": [], "stream": True}
+    )
+    source = ModelSource(
+        id="src_keepalive",
+        name="keepalive-source",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:9/v1",
+        is_enabled=True,
+        supports_chat_completions=False,
+        supports_responses=True,
+    )
+
+    response = await proxy_api_module._source_responses_response(
+        request,
+        payload,
+        source=source,
+        api_key=None,
+        rate_limit_headers={},
+        pre_normalization_effort=None,
+    )
+
+    assert isinstance(response, StreamingResponse)
+    iterator = response.body_iterator.__aiter__()
+    first_chunk = await asyncio.wait_for(iterator.__anext__(), timeout=0.2)
+    assert first_chunk == SSE_KEEPALIVE_FRAME
+    assert keepalives == ["responses_source"]
+    release_upstream.set()
+    remaining: list[str] = []
+    while True:
+        try:
+            remaining.append(cast(str, await asyncio.wait_for(iterator.__anext__(), timeout=0.2)))
+        except StopAsyncIteration:
+            break
+    joined = "".join(remaining)
+    assert "resp_source_delayed" in joined
+    created_at = joined.find("response.created")
+    completed_at = joined.find("response.completed")
+    assert created_at != -1
+    assert completed_at != -1
+    assert created_at < completed_at
+
+
+@pytest.mark.asyncio
+async def test_source_responses_stream_reassembles_crlf_event_blocks(monkeypatch):
+    from app.db.models import ModelSource
+    from app.modules.model_sources.forwarding import SourceResponsesStream, SourceUsageHolder
+
+    async def crlf_split_body():
+        event = 'data: {"type":"response.completed","response":{"id":"resp_crlf"}}\r\n\r\n'
+        mid = max(1, len(event) // 2)
+        yield event[:mid].encode("utf-8")
+        yield event[mid:].encode("utf-8")
+
+    async def fake_stream_source_responses(_source, _payload, **_kwargs):
+        return SourceResponsesStream(
+            body=crlf_split_body(),
+            usage_holder=SourceUsageHolder(),
+            upstream_status_code=200,
+        )
+
+    async def allow_request_limits(*args, **kwargs):
+        del args, kwargs
+        return None
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_api_module, "stream_source_responses", fake_stream_source_responses)
+    monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", allow_request_limits)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [],
+            "client": ("203.0.113.11", 54321),
+        }
+    )
+    payload = proxy_api_module.ResponsesRequest.model_validate(
+        {"model": "src-model", "instructions": "hi", "input": [], "stream": True}
+    )
+    source = ModelSource(
+        id="src_crlf",
+        name="crlf-source",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:9/v1",
+        is_enabled=True,
+        supports_chat_completions=False,
+        supports_responses=True,
+    )
+
+    response = await proxy_api_module._source_responses_response(
+        request,
+        payload,
+        source=source,
+        api_key=None,
+        rate_limit_headers={},
+        pre_normalization_effort=None,
+    )
+    assert isinstance(response, StreamingResponse)
+    joined = "".join([cast(str, chunk) async for chunk in response.body_iterator])
+    assert "resp_crlf" in joined
+    created_at = joined.find("response.created")
+    completed_at = joined.find("response.completed")
+    assert created_at != -1
+    assert completed_at != -1
+    assert created_at < completed_at
+
+
+@pytest.mark.asyncio
+async def test_source_responses_forwards_unparseable_blocks_without_synthetic_terminal(monkeypatch):
+    """Unparseable source data passes through verbatim instead of becoming response.failed."""
+    from app.db.models import ModelSource
+    from app.modules.model_sources.forwarding import SourceResponsesStream, SourceUsageHolder
+
+    malformed_block = 'data: {"type":"response.completed","response":{"id":"resp_unparseable"}\n\n'
+
+    async def malformed_body():
+        yield malformed_block.encode("utf-8")
+
+    async def fake_stream_source_responses(_source, _payload, **_kwargs):
+        return SourceResponsesStream(
+            body=malformed_body(),
+            usage_holder=SourceUsageHolder(),
+            upstream_status_code=200,
+        )
+
+    async def allow_request_limits(*args, **kwargs):
+        del args, kwargs
+        return None
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_api_module, "stream_source_responses", fake_stream_source_responses)
+    monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", allow_request_limits)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [],
+            "client": ("203.0.113.9", 54321),
+        }
+    )
+    payload = proxy_api_module.ResponsesRequest.model_validate(
+        {"model": "src-model", "instructions": "hi", "input": [], "stream": True}
+    )
+    source = ModelSource(
+        id="src_unparseable",
+        name="unparseable-source",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:9/v1",
+        is_enabled=True,
+        supports_chat_completions=False,
+        supports_responses=True,
+    )
+
+    response = await proxy_api_module._source_responses_response(
+        request,
+        payload,
+        source=source,
+        api_key=None,
+        rate_limit_headers={},
+        pre_normalization_effort=None,
+    )
+
+    assert isinstance(response, StreamingResponse)
+    chunks = [cast(str, chunk) async for chunk in response.body_iterator]
+    joined = "".join(chunks)
+    assert malformed_block in joined
+    assert "response.failed" not in joined
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_closes_owner_when_aiter_fails():
+    closed: list[str] = []
+
+    class _Owner:
+        def __aiter__(self):
+            closed.append("aiter")
+            raise RuntimeError("aiter failed")
+
+        async def aclose(self) -> None:
+            closed.append("owner")
+
+    with pytest.raises(RuntimeError, match="aiter failed"):
+        async for _ in proxy_api_module._iter_source_sse_event_blocks(_Owner()):
+            pass
+
+    assert closed == ["aiter", "owner"]
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_closes_owner_when_iterator_close_fails():
+    closed: list[str] = []
+
+    class _Iterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            closed.append("iterator")
+            raise RuntimeError("iterator close failed")
+
+    class _Owner:
+        def __aiter__(self):
+            return _Iterator()
+
+        async def aclose(self) -> None:
+            closed.append("owner")
+
+    with pytest.raises(RuntimeError, match="iterator close failed"):
+        async for _ in proxy_api_module._iter_source_sse_event_blocks(_Owner()):
+            pass
+
+    assert closed == ["iterator", "owner"]
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_swallows_lf_residue_of_split_crlf():
+    """...\r\n\r | \n chunking dispatches at the bare CR and drops the LF residue."""
+
+    async def split_after_cr_body():
+        yield b'data: {"type":"response.created"}\r\n\r'
+        yield b'\ndata: {"type":"response.completed"}\n\n'
+
+    blocks = [
+        block
+        async for block in proxy_api_module._iter_source_sse_event_blocks(
+            split_after_cr_body(),
+            max_event_bytes=4096,
+        )
+    ]
+
+    assert blocks == [
+        'data: {"type":"response.created"}\r\n\r',
+        'data: {"type":"response.completed"}\n\n',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_ignores_leading_utf8_bom():
+    """One optional leading UTF-8 BOM is ignored, split across chunks or not."""
+
+    async def bom_body():
+        yield b"\xef\xbb"
+        yield b'\xbfdata: {"type":"response.completed","response":{"id":"resp_bom"}}\n\n'
+
+    blocks = [
+        block
+        async for block in proxy_api_module._iter_source_sse_event_blocks(
+            bom_body(),
+            max_event_bytes=4096,
+        )
+    ]
+
+    assert blocks == ['data: {"type":"response.completed","response":{"id":"resp_bom"}}\n\n']
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_preserves_crlf_and_cr_terminators():
+    async def body():
+        yield b'event: response.completed\r\ndata: {"type":"response.completed"}\r\n\r\n'
+        yield b'event: response.failed\rdata: {"type":"response.failed"}\r\r'
+
+    blocks = [block async for block in proxy_api_module._iter_source_sse_event_blocks(body())]
+    assert blocks == [
+        'event: response.completed\r\ndata: {"type":"response.completed"}\r\n\r\n',
+        'event: response.failed\rdata: {"type":"response.failed"}\r\r',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_preserves_mixed_lf_cr_terminators():
+    async def body():
+        yield b'data: {"type":"response.completed","response":{"id":"resp_lf_cr"}}\n\r'
+        yield b'data: {"type":"response.failed"}\n\r\n'
+
+    blocks = [block async for block in proxy_api_module._iter_source_sse_event_blocks(body())]
+    assert blocks == [
+        'data: {"type":"response.completed","response":{"id":"resp_lf_cr"}}\n\r',
+        'data: {"type":"response.failed"}\n\r\n',
+    ]
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_dispatches_cr_only_without_waiting():
+    release_next = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def body():
+        try:
+            yield b'data: {"type":"response.completed","response":{"id":"resp_cr"}}\r\r'
+            await release_next.wait()
+            yield b'data: {"type":"response.failed"}\r\r'
+        finally:
+            closed.set()
+
+    iterator = proxy_api_module._iter_source_sse_event_blocks(body()).__aiter__()
+    first = await asyncio.wait_for(iterator.__anext__(), timeout=0.2)
+    assert first == 'data: {"type":"response.completed","response":{"id":"resp_cr"}}\r\r'
+    release_next.set()
+    second = await asyncio.wait_for(iterator.__anext__(), timeout=0.2)
+    assert second.endswith("\r\r")
+    with pytest.raises(StopAsyncIteration):
+        await iterator.__anext__()
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_iter_source_sse_event_blocks_rejects_oversize_event():
+    from app.core.clients.proxy import StreamEventTooLargeError
+
+    async def body():
+        yield b"data: " + (b"x" * 64) + b"\n\n"
+
+    with pytest.raises(StreamEventTooLargeError):
+        async for _ in proxy_api_module._iter_source_sse_event_blocks(body(), max_event_bytes=32):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_wrap_source_responses_native_codex_preserves_codex_events_and_keepalive(monkeypatch):
+    keepalives: list[str] = []
+    release_upstream = asyncio.Event()
+
+    async def delayed_body():
+        await release_upstream.wait()
+        yield (
+            b'data: {"type":"codex.rate_limits","plan_type":"pro","rate_limits":{"allowed":true}}\n\n'
+            b'data: {"type":"response.completed","response":{"id":"resp_codex_src","output":[]}}\n\n'
+        )
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0.01)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        proxy_api_module,
+        "_record_stream_keepalive",
+        lambda surface: keepalives.append(surface),
+    )
+
+    stream = proxy_api_module._wrap_source_responses_public_stream(
+        delayed_body(),
+        enforce_openai_sdk_contract=False,
+        native_codex_heartbeat=True,
+    )
+    iterator = stream.__aiter__()
+    first = await asyncio.wait_for(iterator.__anext__(), timeout=0.2)
+    assert first == CODEX_KEEPALIVE_FRAME
+    # Prefixed heartbeat does not record metrics; wait for an injected idle frame.
+    second = await asyncio.wait_for(iterator.__anext__(), timeout=0.2)
+    assert second == CODEX_KEEPALIVE_FRAME
+    assert keepalives == ["responses_source"]
+    release_upstream.set()
+    remaining = [chunk async for chunk in iterator]
+    joined = "".join(remaining)
+    assert "codex.rate_limits" in joined
+    assert "response.created" not in joined
+    assert "resp_codex_src" in joined
+
+
+@pytest.mark.asyncio
+async def test_wrap_source_responses_closes_source_on_early_error_and_client_close(monkeypatch):
+    closed: list[str] = []
+
+    async def error_body():
+        try:
+            yield b'data: {"type":"error","error":{"message":"boom","code":"server_error"}}\n\n'
+            yield b'data: {"type":"response.completed","response":{"id":"resp_skip"}}\n\n'
+        finally:
+            closed.append("source")
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+
+    chunks = [
+        chunk
+        async for chunk in proxy_api_module._wrap_source_responses_public_stream(
+            error_body(),
+            enforce_openai_sdk_contract=True,
+        )
+    ]
+    joined = "".join(chunks)
+    assert "response.failed" in joined
+    assert "resp_skip" not in joined
+    assert closed == ["source"]
+
+    closed.clear()
+    hold = asyncio.Event()
+
+    async def held_body():
+        try:
+            yield b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_hold"}}\n\n'
+            await hold.wait()
+            yield b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_hold"}}\n\n'
+        finally:
+            closed.append("source")
+
+    stream = proxy_api_module._wrap_source_responses_public_stream(
+        held_body(),
+        enforce_openai_sdk_contract=True,
+    )
+    iterator = stream.__aiter__()
+    first = await iterator.__anext__()
+    assert "response.created" in first
+    await cast(Any, iterator).aclose()
+    assert closed == ["source"]
+    hold.set()
+
+
+@pytest.mark.asyncio
+async def test_wrap_source_responses_closes_raw_source_after_initial_heartbeat_disconnect(monkeypatch):
+    """A native client dropping right after the prefixed heartbeat must close the raw source."""
+
+    class _RawSource:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __aiter__(self) -> "_RawSource":
+            return self
+
+        async def __anext__(self) -> bytes:
+            await asyncio.Event().wait()
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+
+    raw_source = _RawSource()
+    stream = proxy_api_module._wrap_source_responses_public_stream(
+        raw_source,
+        enforce_openai_sdk_contract=False,
+        native_codex_heartbeat=True,
+    )
+    iterator = stream.__aiter__()
+    first = await asyncio.wait_for(iterator.__anext__(), timeout=0.2)
+    assert first == CODEX_KEEPALIVE_FRAME
+    # None of the inner layers has started iterating yet; closing the wrapper
+    # must still release the eagerly opened source body.
+    await cast(Any, iterator).aclose()
+    assert raw_source.closed is True
+
+
+@pytest.mark.asyncio
+async def test_source_stream_retry_control_block_keeps_truncation_failure(monkeypatch):
+    """Valid non-data control blocks pass through without suppressing truncation synthesis."""
+
+    async def control_then_truncated_body():
+        yield b"retry: 1000\n\n"
+        yield b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_ctrl"}}\n\n'
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+
+    chunks = [
+        chunk
+        async for chunk in proxy_api_module._wrap_source_responses_public_stream(
+            control_then_truncated_body(),
+            enforce_openai_sdk_contract=True,
+        )
+    ]
+    joined = "".join(chunks)
+    assert "retry: 1000" in joined
+    assert "resp_ctrl" in joined
+    assert "response.failed" in joined
+
+
+@pytest.mark.asyncio
+async def test_source_stream_data_substring_in_field_value_keeps_truncation_failure(monkeypatch):
+    """A field value containing the literal 'data:' is not a data block and must not suppress failures."""
+
+    async def id_field_then_truncated_body():
+        yield b"id: data:1\n\n"
+        yield b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_idfield"}}\n\n'
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+
+    chunks = [
+        chunk
+        async for chunk in proxy_api_module._wrap_source_responses_public_stream(
+            id_field_then_truncated_body(),
+            enforce_openai_sdk_contract=True,
+        )
+    ]
+    joined = "".join(chunks)
+    assert "id: data:1" in joined
+    assert "resp_idfield" in joined
+    assert "response.failed" in joined
+
+
+@pytest.mark.asyncio
+async def test_source_stream_unicode_separator_in_field_value_keeps_truncation_failure(monkeypatch):
+    """U+2028 inside a field value must not expose a false data line: SSE splits only on CR/LF/CRLF."""
+
+    async def unicode_field_then_truncated_body():
+        yield "id: metadata\u2028data:oops\n\n".encode("utf-8")
+        yield b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_u2028"}}\n\n'
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+
+    chunks = [
+        chunk
+        async for chunk in proxy_api_module._wrap_source_responses_public_stream(
+            unicode_field_then_truncated_body(),
+            enforce_openai_sdk_contract=True,
+        )
+    ]
+    joined = "".join(chunks)
+    assert "metadata\u2028data:oops" in joined
+    assert "resp_u2028" in joined
+    assert "response.failed" in joined
+
+
+@pytest.mark.asyncio
+async def test_source_stream_bare_data_field_suppresses_synthetic_terminal(monkeypatch):
+    """The valid empty-field form (a bare 'data' line) counts as unparseable source data."""
+
+    async def bare_data_body():
+        yield b"data\n\n"
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+
+    chunks = [
+        chunk
+        async for chunk in proxy_api_module._wrap_source_responses_public_stream(
+            bare_data_body(),
+            enforce_openai_sdk_contract=True,
+        )
+    ]
+    joined = "".join(chunks)
+    assert "data\n\n" in joined
+    assert "response.failed" not in joined
+
+
+@pytest.mark.asyncio
+async def test_wrap_source_responses_preserves_crlf_framing_of_unchanged_events(monkeypatch):
+    """An unchanged CRLF-framed standard event must pass through byte-identically."""
+    crlf_delta_block = (
+        "event: response.output_text.delta\r\n"
+        'data: {"type":"response.output_text.delta","item_id":"item_crlf","output_index":0,'
+        '"content_index":0,"delta":"hi"}\r\n\r\n'
+    )
+
+    async def crlf_framed_body():
+        yield b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_crlf_frame"}}\n\n'
+        yield crlf_delta_block.encode("utf-8")
+        yield (
+            b"event: response.completed\n"
+            b'data: {"type":"response.completed","response":{"id":"resp_crlf_frame","output":[]}}\n\n'
+        )
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+
+    chunks = [
+        chunk
+        async for chunk in proxy_api_module._wrap_source_responses_public_stream(
+            crlf_framed_body(),
+            enforce_openai_sdk_contract=True,
+        )
+    ]
+    joined = "".join(chunks)
+    assert crlf_delta_block in joined
+    assert "resp_crlf_frame" in joined
+
+
+@pytest.mark.asyncio
+async def test_source_responses_stream_preserves_split_utf8_and_crlf(monkeypatch):
+    from app.db.models import ModelSource
+    from app.modules.model_sources.forwarding import SourceResponsesStream, SourceUsageHolder
+
+    async def split_boundary_body():
+        # "é" is UTF-8 C3 A9; split after C3. Also split CRLF after CR.
+        prefix = b'data: {"type":"response.completed","response":{"id":"resp_'
+        mid = "caf\u00e9".encode("utf-8")
+        yield prefix + mid[:4]  # ends mid UTF-8 sequence for é
+        yield mid[4:] + b'"}}\r'
+        yield b"\n\r\n"
+
+    async def fake_stream_source_responses(_source, _payload, **_kwargs):
+        return SourceResponsesStream(
+            body=split_boundary_body(),
+            usage_holder=SourceUsageHolder(),
+            upstream_status_code=200,
+        )
+
+    async def allow_request_limits(*args, **kwargs):
+        del args, kwargs
+        return None
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_api_module, "stream_source_responses", fake_stream_source_responses)
+    monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", allow_request_limits)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [],
+            "client": ("203.0.113.12", 54321),
+        }
+    )
+    payload = proxy_api_module.ResponsesRequest.model_validate(
+        {"model": "src-model", "instructions": "hi", "input": [], "stream": True}
+    )
+    source = ModelSource(
+        id="src_utf8_crlf",
+        name="utf8-crlf-source",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:9/v1",
+        is_enabled=True,
+        supports_chat_completions=False,
+        supports_responses=True,
+    )
+
+    response = await proxy_api_module._source_responses_response(
+        request,
+        payload,
+        source=source,
+        api_key=None,
+        rate_limit_headers={},
+        pre_normalization_effort=None,
+    )
+    assert isinstance(response, StreamingResponse)
+    joined = "".join([cast(str, chunk) async for chunk in response.body_iterator])
+    assert "resp_caf" in joined
+    assert "\\u00e9" in joined or "caf\u00e9" in joined
+    created_at = joined.find("response.created")
+    completed_at = joined.find("response.completed")
+    assert created_at != -1
+    assert completed_at != -1
+    assert created_at < completed_at
+
+
+@pytest.mark.asyncio
+async def test_source_responses_normalize_error_still_settles_reservation(monkeypatch):
+    """Normalize early-return must not aclose settlement as client_disconnected.
+
+    The source ends with an ``error`` terminal the client receives as
+    ``response.failed``, so the outer reservation is disposed of exactly once
+    on the normal-completion path -- released, never charged and never
+    recorded as a client disconnect.
+    """
+    from app.db.models import ModelSource
+    from app.modules.model_sources.forwarding import SourceResponsesStream, SourceUsage, SourceUsageHolder
+
+    settle_calls: list[object] = []
+    release_calls: list[object] = []
+    log_statuses: list[str] = []
+
+    async def error_then_completed_body():
+        yield b'data: {"type":"error","error":{"message":"boom","code":"server_error"}}\n\n'
+        yield b'data: {"type":"response.completed","response":{"id":"resp_should_not_matter"}}\n\n'
+
+    async def fake_stream_source_responses(_source, _payload, **_kwargs):
+        return SourceResponsesStream(
+            body=error_then_completed_body(),
+            usage_holder=SourceUsageHolder(usage=SourceUsage(input_tokens=1, output_tokens=1)),
+            upstream_status_code=200,
+        )
+
+    async def allow_request_limits(*args, **kwargs):
+        del args, kwargs
+        return object()
+
+    async def record_settle(reservation, **kwargs):
+        del kwargs
+        settle_calls.append(reservation)
+        return True
+
+    async def record_release(reservation):
+        release_calls.append(reservation)
+
+    async def record_log(*args, **kwargs):
+        del args
+        log_statuses.append(str(kwargs.get("status")))
+
+    settings = SimpleNamespace(sse_keepalive_interval_seconds=0)
+    monkeypatch.setattr(proxy_api_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_api_module, "stream_source_responses", fake_stream_source_responses)
+    monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", allow_request_limits)
+    monkeypatch.setattr(proxy_api_module, "_settle_source_reservation", record_settle)
+    monkeypatch.setattr(proxy_api_module, "_release_reservation", record_release)
+    monkeypatch.setattr(proxy_api_module, "_log_source_chat_completion", record_log)
+    monkeypatch.setattr(proxy_api_module, "_reservation_requires_usage", lambda _reservation: False)
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [],
+            "client": ("203.0.113.10", 54321),
+        }
+    )
+    payload = proxy_api_module.ResponsesRequest.model_validate(
+        {"model": "src-model", "instructions": "hi", "input": [], "stream": True}
+    )
+    source = ModelSource(
+        id="src_normalize_error",
+        name="normalize-error-source",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:9/v1",
+        is_enabled=True,
+        supports_chat_completions=False,
+        supports_responses=True,
+    )
+
+    response = await proxy_api_module._source_responses_response(
+        request,
+        payload,
+        source=source,
+        api_key=None,
+        rate_limit_headers={},
+        pre_normalization_effort=None,
+    )
+    assert isinstance(response, StreamingResponse)
+    chunks = [cast(str, chunk) async for chunk in response.body_iterator]
+    joined = "".join(chunks)
+    assert "response.created" in joined
+    assert "response.failed" in joined
+    assert "resp_should_not_matter" not in joined
+    # The client received a failure terminal: the reservation is released on the
+    # normal-completion path (never charged, never a client disconnect).
+    assert release_calls, "normalize early-return must still dispose of the outer reservation"
+    assert settle_calls == []
+    assert "cancelled" not in log_statuses
+
+
+@pytest.mark.asyncio
+async def test_backend_desktop_openai_shape_preserves_native_event_order(
     async_client,
     monkeypatch,
 ):
@@ -2796,12 +4176,11 @@ async def test_backend_desktop_openai_shape_uses_codex_heartbeat_with_sdk_normal
         account_suffix="desktop_openai_shape",
     )
 
-    assert lines[:2] == CODEX_KEEPALIVE_FRAME.strip().splitlines()
     event_types = [event.get("type") for event in _sse_data_events(lines)]
-    standard_event_types = [event_type for event_type in event_types if event_type != "codex.keepalive"]
-    assert standard_event_types[0] == "response.created"
-    assert "codex.rate_limits" not in event_types
-    assert "response.completed" in standard_event_types
+    assert event_types[0] == "codex.rate_limits"
+    assert "codex.keepalive" not in event_types
+    assert "response.created" not in event_types
+    assert "response.completed" in event_types
 
 
 @pytest.mark.asyncio
